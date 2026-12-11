@@ -5,6 +5,7 @@ Server plugin for OpenCode 2.4.2. Delegating or mentioning the app in Linear ope
 ```
 Linear → Funnel → 127.0.0.1:7941/hooks/linear → plugin in the OpenCode process
                                                   ├─ SQLite: deliveries and bindings
+                                                  ├─ OAuth callback: /hooks/linear/oauth/callback
                                                   ├─ session in a fixed repository
                                                   └─ Linear MCP / Agent Activities
 ```
@@ -21,17 +22,9 @@ Linear → Funnel → 127.0.0.1:7941/hooks/linear → plugin in the OpenCode pro
    }
    ```
 
-3. Set up a [Linear OAuth application](https://linear.app/developers/agents) with the **Agent session events** webhook category. Install it with `actor=app`, `app:assignable`, optionally `app:mentionable`, and the scopes needed to work on issues (`read`, `write` if the agent should modify them). Initial OAuth authorization happens outside the plugin. Store the grant outside the repository in a file with `0600` permissions:
-
-   ```json
-   {
-     "access_token": "<app access token>",
-     "refresh_token": "<installation refresh token>",
-     "expires_at": 1800000000000
-   }
-   ```
-
-   `expires_at` is the **actual** expiration timestamp in milliseconds since the Unix epoch: `Date.now() + expires_in * 1000` at token exchange time. The plugin refreshes the grant and atomically writes the new token pair; the directory must be writable. If another process manages the token, provide only `access_token` and atomically replace the file before expiration. The plugin checks the file every 30 s and reloads MCP.
+3. Set up a [Linear OAuth application](https://linear.app/developers/agents) with:
+   - **Webhook URL**: `<public-url>/hooks/linear` with the **Agent session events** category enabled.
+   - **Callback URL**: `<public-url>/hooks/linear/oauth/callback`.
 
 4. Set the process environment:
 
@@ -39,14 +32,16 @@ Linear → Funnel → 127.0.0.1:7941/hooks/linear → plugin in the OpenCode pro
    |---|---|
    | `LINEAR_AGENT_DIRECTORY` | Full path to the dedicated checkout |
    | `LINEAR_STATE_DIRECTORY` | Private, persistent directory outside the checkout for the queue database |
-   | `LINEAR_GRANT_FILE` | Full path to the grant file |
-   | `LINEAR_CLIENT_ID`, `LINEAR_ORGANIZATION_ID` | OAuth app ID and Linear workspace ID |
+   | `LINEAR_GRANT_FILE` | Full path where the OAuth grant JSON is stored (created automatically by `/linear-connect`, `0600`) |
+   | `LINEAR_CLIENT_ID`, `LINEAR_CLIENT_SECRET` | OAuth app client ID and secret |
    | `LINEAR_WEBHOOK_SECRET` | Webhook signing secret |
-   | `LINEAR_CLIENT_SECRET` | Required for automatic grant refresh |
+   | `LINEAR_PUBLIC_URL` (or `LINEAR_REDIRECT_URI`) | Public Funnel origin (e.g. `https://czujna-jola-linear.tailnet.ts.net`), used to build `/hooks/linear/oauth/callback` |
+   | `LINEAR_ORGANIZATION_ID` | Optional Linear workspace ID guard; if omitted, discovered automatically on `/linear-connect` and saved in the grant file |
+   | `LINEAR_OAUTH_SCOPES` | Optional comma-separated scopes (default: `read,write,app:assignable,app:mentionable`) |
    | `LINEAR_WEBHOOK_PORT`, `LINEAR_OPENCODE_PORT` | Optional, defaults to `7941` and `4096`; pick two free ports |
 
-5. From the plugin directory, run `bun run start`. The launcher starts a private `opencode serve`, authenticates locally, and activates the plugin before printing `Linear webhook ready`. No TUI is required. For hosts that need automatic startup on reboot, use the same command under a service manager (e.g., systemd: `WorkingDirectory` pointing to the plugin directory, `ExecStart` calling `bun /full/path/scripts/serve.ts` directly, `Restart=on-failure`). The service account must have `opencode` in `PATH` and access to the configured model provider.
-6. Point [Tailscale Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel) **at the webhook port**: `tailscale funnel --bg http://127.0.0.1:7941`. In Linear, set the webhook URL to the Funnel URL with the `/hooks/linear` suffix. `GET /hooks/linear` should return `405`, and `/api/info` through Funnel should return `404`. Then delegate a test issue to the agent.
+5. From any OpenCode session in the configured directory, run `/linear-connect` (or `/linear-connect update` to update scopes on an existing installation). Open the one-time OAuth 2.0 + PKCE link (valid for 10 minutes) in your browser; `/hooks/linear/oauth/callback` verifies state and workspace, writes `LINEAR_GRANT_FILE` atomically (`0600`), activates `linear-app` MCP immediately without restarting, and refreshes rotating tokens automatically every 30 s.
+6. From the plugin directory, run `bun run start` (or run inside `opencode serve --service`). Point [Tailscale Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel) **at the webhook port**: `tailscale funnel --bg http://127.0.0.1:7941` (or a Kubernetes Tailscale Funnel Ingress with prefix `/hooks/linear`). `GET /hooks/linear` should return `405`, and `/api/info` through Funnel should return `404`. Then delegate a test issue to the agent.
 
 ## Deliveries and state
 
@@ -62,4 +57,4 @@ bun test
 python3 test/headless.py
 ```
 
-The Bun tests verify signatures, session bindings, delivery retries, stop signals, and response tools against mocked APIs. The headless test starts a local OpenCode instance twice against the same temporary data directory and verifies webhook behavior across restarts. It does not require a Linear account, a model, or a public tunnel.
+The Bun tests verify signatures, OAuth PKCE flow, session bindings, delivery retries, stop signals, and response tools against mocked APIs. The headless test starts a local OpenCode instance twice against the same temporary data directory and verifies webhook behavior across restarts. It does not require a Linear account, a model, or a public tunnel.
