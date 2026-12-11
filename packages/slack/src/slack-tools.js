@@ -52,7 +52,7 @@ async function resolveTarget(call, target, row) {
   return { channel: path[1], message, root }
 }
 
-export async function runSlackTool({ name, args, row, config, identity, call, authorize }) {
+export async function runSlackTool({ name, args, row, config, identity, call, authorize, onPost }) {
   const destination = await resolveTarget(call, args.target, row)
   const { channel } = destination
   if (!allowsChannel(config, channel) || (name === "slack_read_thread" && row && row.channel !== channel)) {
@@ -75,6 +75,7 @@ export async function runSlackTool({ name, args, row, config, identity, call, au
       if (!args.text.trim()) throw new Error("Provide a non-empty Slack message.")
       const posted = await call("chat.postMessage", { channel, ...(ts ? { thread_ts: ts } : {}),
         text: args.text, mrkdwn: false, link_names: false, unfurl_links: false, unfurl_media: false })
+      if (!ts && posted?.ts) onPost?.({ channel, ts: posted.ts, text: args.text })
       return { content: `Posted to ${channel} (timestamp ${posted.ts}).` }
     }
     case "slack_add_reaction": {

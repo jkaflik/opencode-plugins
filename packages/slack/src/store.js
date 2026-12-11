@@ -21,10 +21,12 @@ export function openStore(directory) {
     CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, session TEXT, ts TEXT, pending INTEGER, created INTEGER);
     CREATE INDEX IF NOT EXISTS pending_receipts ON receipts(session,pending);
     CREATE TABLE IF NOT EXISTS progress_notes (session TEXT PRIMARY KEY, run TEXT NOT NULL, started INTEGER NOT NULL, ts TEXT);
+    CREATE TABLE IF NOT EXISTS bot_posts (id TEXT PRIMARY KEY, team TEXT, bot TEXT, channel TEXT, ts TEXT, text TEXT, created INTEGER);
   `)
   const expire = () => {
     db.run("DELETE FROM form_drafts WHERE updated < unixepoch()-86400")
     db.run("DELETE FROM receipts WHERE created < unixepoch()-172800")
+    db.run("DELETE FROM bot_posts WHERE created < unixepoch()-2592000")
   }
   expire()
   return {
@@ -32,6 +34,12 @@ export function openStore(directory) {
     save: config => db.query("INSERT OR REPLACE INTO settings VALUES (1,?)").run(JSON.stringify(config)),
     thread: id => db.query("SELECT * FROM threads WHERE id=?").get(id),
     bind: row => db.query("INSERT OR IGNORE INTO threads VALUES (?,?,?,?,?,?)").run(row.id, row.team, row.bot, row.channel, row.ts, row.owner),
+    trackPost: row => {
+      db.run("DELETE FROM bot_posts WHERE created < unixepoch()-2592000")
+      db.query("INSERT OR REPLACE INTO bot_posts VALUES (?,?,?,?,?,?,unixepoch())").run(row.id, row.team, row.bot, row.channel, row.ts, row.text)
+    },
+    botPost: id => db.query("SELECT * FROM bot_posts WHERE id=? AND created >= unixepoch()-2592000").get(id),
+    dropPost: id => db.query("DELETE FROM bot_posts WHERE id=?").run(id),
     card: key => db.query("SELECT * FROM cards WHERE key=?").get(key),
     request: (target, request) => db.query("SELECT * FROM cards WHERE target=? AND request=?").get(target, request),
     addCard: row => db.query("INSERT INTO cards VALUES (?,?,?,?,?,NULL)").run(row.key, row.target, row.request, row.kind, row.root),
