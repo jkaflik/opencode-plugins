@@ -53,7 +53,7 @@ function fixture({ onCall, content, download, upload } = {}) {
     event: { type: "app_mention", text: "<@UB> find my project", channel: "C1", ts, user: "U1", ...overrides } })
   const click = (action, changes = {}) => bridge.interactive({ type: "block_actions", actions: [action], user: { id: "U2" },
     team: { id: "T1" }, channel: { id: "C1" }, message: { ts: "1760000001.000012", thread_ts: ts }, ...changes })
-  return { bridge, config, store, dir, calls, feedback, prompts, sessions, decisions, replies, cancelled, channel, form, send, click }
+  return { bridge, client, config, store, dir, calls, feedback, prompts, sessions, decisions, replies, cancelled, channel, form, send, click }
 }
 
 test("overlapping Slack deliveries reuse the same native admission ID; distinct roots are separate", async () => {
@@ -685,4 +685,134 @@ test("allowAttachmentOnly defaults to true, merges onto legacy stored settings, 
   expect(disabled.allowAttachmentOnly).toBe(false)
   const kept = validate({ users: "U1", channels: "", agent: "", enabled: false, revision: disabled.revision }, disabled, env)
   expect(kept.allowAttachmentOnly).toBe(false)
+})
+
+test("concurrent permission.replied waits for in-flight sendCard so Slack buttons are never orphaned", async () => {
+  const posting = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const f = fixture({ async onCall(method) {
+    if (method === "chat.postMessage") {
+      posting.resolve()
+      await release.promise
+      return { ts: "1760000099.000001" }
+    }
+  } })
+  await f.send({})
+  const sessionID = f.prompts[0].sessionID
+  const ask = f.bridge.event({ type: "permission.asked", data: { sessionID, id: "p-race", action: "edit", resources: ["/src/a"] } })
+  await posting.promise
+  const reply = f.bridge.event({ type: "permission.replied", data: { sessionID, requestID: "p-race", reply: "once" } })
+  release.resolve()
+  await Promise.all([ask, reply])
+  expect(f.calls.map(c => c.method)).toEqual(["chat.postMessage", "chat.update"])
+  expect(f.calls[1].body.ts).toBe("1760000099.000001")
+  expect(f.store.request(sessionID, "p-race")).toBeNull()
+})
+
+test("permission card still posts when tool preview lookup fails; stale button click resolves card cleanly", async () => {
+  const f = fixture()
+  f.client.session.message.get = async () => { throw new Error("temporary lookup failure") }
+  f.client.permission.reply = async () => { throw { _tag: "PermissionNotFoundError" } }
+  await f.send({})
+  const sessionID = f.prompts[0].sessionID
+  await f.bridge.event({ type: "permission.asked", data: {
+    sessionID, id: "p-stale", action: "shell", resources: ["ls"],
+    source: { type: "tool", messageID: "m1", id: "t1" },
+  } })
+  expect(f.calls[0].method).toBe("chat.postMessage")
+  const allow = f.calls[0].body.blocks.at(-1).elements[0]
+  await f.click(allow)
+  expect(f.calls.map(c => c.method)).toEqual(["chat.postMessage", "chat.update"])
+  expect(f.calls[1].body.text).toContain("Already resolved")
+  expect(f.store.request(sessionID, "p-stale")).toBeNull()
+})
+
+test("duplicate prompt failure posts one error; subsequent retry success restores eyes reaction", async () => {
+  let attempts = 0
+  const f = fixture()
+  f.client.session.prompt = async input => {
+    attempts++
+    if (attempts <= 2) throw new Error("temporary prompt failure")
+    f.prompts.push(input)
+  }
+  await expect(f.send({})).rejects.toThrow("temporary prompt failure")
+  await expect(f.send({ type: "message" })).rejects.toThrow("temporary prompt failure")
+  expect(f.calls.filter(c => c.method === "chat.postMessage")).toHaveLength(1)
+  await f.send({ type: "message" })
+  await new Promise(resolve => setImmediate(resolve))
+  expect(f.prompts).toHaveLength(1)
+  expect(f.feedback.some(c => c.method === "reactions.remove" && c.body.name === "warning")).toBe(true)
+  expect(f.store.receiptTs(f.prompts[0].sessionID, f.prompts[0].id)).toBe(ts)
+})
+
+test("failed final reply marks receipt with warning instead of white_check_mark on execution.succeeded", async () => {
+  const f = fixture({ onCall(method) {
+    if (method === "chat.postMessage") throw new Error("slack 500")
+  } })
+  const sessionID = await beginRun(f)
+  await f.bridge.event({ type: "session.inbox.delivered", data: { sessionID, inboxID: f.prompts[0].id } })
+  await expect(finalReply(f, sessionID)).rejects.toThrow("slack 500")
+  await f.bridge.event({ type: "session.execution.succeeded", data: { sessionID } })
+  await new Promise(resolve => setImmediate(resolve))
+  expect(f.feedback.filter(c => c.body.name === "warning").map(c => c.body.timestamp)).toEqual([ts])
+  expect(f.feedback.filter(c => c.body.name === "white_check_mark")).toBeEmpty()
+})
+
+test("progress.note falls back to posting a new note if the previous progress message was deleted", async () => {
+  const first = Promise.withResolvers()
+  const recovered = Promise.withResolvers()
+  let postCount = 0
+  const f = fixture({ onCall(method) {
+    if (method === "chat.postMessage") {
+      postCount++
+      if (postCount === 1) first.resolve()
+      if (postCount === 2) recovered.resolve()
+      return { ts: `176000010${postCount}.000001` }
+    }
+    if (method === "chat.update") throw Object.assign(new Error(), { code: "message_not_found" })
+  } })
+  const sessionID = await beginRun(f)
+  await f.bridge.note(sessionID, "Step one.")
+  await first.promise
+  await f.bridge.note(sessionID, "Step two.")
+  await recovered.promise
+  await new Promise(resolve => setImmediate(resolve))
+  expect(f.store.progress(sessionID).ts).toBe("1760000102.000001")
+})
+
+test("pending() isolates per-item errors, cleans up un-updatable progress notes and stale receipts, and recovers remaining cards", async () => {
+  const f = fixture({ onCall(method, body) {
+    if (method === "chat.update" && body.ts === "1760000000.000099") {
+      throw Object.assign(new Error(), { code: "cant_update_message" })
+    }
+  } })
+  await f.send({})
+  const sessionID = f.prompts[0].sessionID
+  // Create a stale progress note whose message cannot be updated.
+  f.store.beginProgress(sessionID, "old-run", Date.now() - 60000)
+  f.store.progressPosted(sessionID, "old-run", "1760000000.000099")
+  // Create a second active session with a pending permission.
+  await f.send({ ts: "1760000070.000001" })
+  const activeSessionID = f.prompts[1].sessionID
+  f.client.session.active = async () => ({ "deleted-session": true, [activeSessionID]: true })
+  f.client.session.inbox = { list: async () => [] }
+  f.client.permission.list = async ({ sessionID: id }) => id === activeSessionID
+    ? [{ sessionID: activeSessionID, id: "p-recover", action: "edit", resources: ["/a"] }] : []
+  f.client.session.form.list = async () => []
+
+  await f.bridge.pending()
+  await new Promise(resolve => setImmediate(resolve))
+
+  expect(f.store.progress(sessionID)).toBeNull()
+  expect(f.store.receiptTs(sessionID, f.prompts[0].id)).toBeUndefined()
+  expect(f.calls.some(c => c.method === "chat.postMessage" && c.body.text.includes("Permission: edit"))).toBe(true)
+})
+
+test("thread_broadcast replies and <@BOT|name> mentions are accepted", async () => {
+  const f = fixture()
+  await f.send({ text: "<@UB|mlody> start here" })
+  await f.send({ type: "message", subtype: "thread_broadcast", thread_ts: ts, ts: "1760000005.000001", text: "broadcast reply", user: "U2" })
+  expect(f.prompts).toHaveLength(2)
+  expect(f.prompts[0].text).toBe("start here")
+  expect(f.prompts[1].text).toBe("broadcast reply")
 })

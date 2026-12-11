@@ -41,12 +41,13 @@ async function resolveTarget(call, target, row) {
   if (mention) return { channel: mention[1] }
   if (target.startsWith("#")) {
     let cursor
-    do {
+    for (let pages = 0; pages < 50; pages++) {
       const page = await call("users.conversations", { types: "public_channel,private_channel", exclude_archived: true, limit: 200, ...(cursor ? { cursor } : {}) })
-      const match = page.channels.find(channel => `#${channel.name}` === target)
+      const match = (page.channels ?? []).find(channel => `#${channel.name}` === target)
       if (match) return { channel: match.id }
       cursor = page.response_metadata?.next_cursor
-    } while (cursor)
+      if (!cursor) break
+    }
     throw new Error("Slack channel unavailable. Check the name or use its ID.")
   }
   const url = URL.canParse(target) && new URL(target)

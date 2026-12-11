@@ -5,6 +5,15 @@ export const progressTool = {
   input: { type: "object", properties: { text: { type: "string", minLength: 1, maxLength: 240 } }, required: ["text"], additionalProperties: false },
 }
 
+const PERMANENT_UPDATE_ERRORS = new Set([
+  "message_not_found",
+  "cant_update_message",
+  "channel_not_found",
+  "not_in_channel",
+  "is_archived",
+  "thread_not_found",
+])
+
 export function createProgress({ store, call, post, active, queue, signal, track, report }) {
   const pending = new Map()
   const locked = (row, fn) => queue(`progress:${row.id}`, () => { if (active(row)) return fn() })
@@ -39,11 +48,14 @@ export function createProgress({ store, call, post, active, queue, signal, track
   }
 
   async function settle(row, current, text) {
-    if (current.ts) {
-      try { await call("chat.update", { channel: row.channel, ts: current.ts, text, blocks: [], mrkdwn: false }) }
-      catch (error) { if (error.code !== "message_not_found") throw error }
+    try {
+      if (current.ts) {
+        try { await call("chat.update", { channel: row.channel, ts: current.ts, text, blocks: [], mrkdwn: false }) }
+        catch (error) { if (!PERMANENT_UPDATE_ERRORS.has(error?.code)) throw error }
+      }
+    } finally {
+      store.endProgress(row.id, current.run)
     }
-    store.endProgress(row.id, current.run)
   }
 
   function start(row, run, started) {
@@ -77,10 +89,16 @@ export function createProgress({ store, call, post, active, queue, signal, track
           if (live?.run !== current.run) return
           const blocks = [{ type: "context", elements: [{ type: "plain_text", text: next.text }] }]
           if (live.ts) {
-            await call("chat.update", { channel: row.channel, ts: live.ts, text: next.text, blocks, mrkdwn: false })
+            try {
+              await call("chat.update", { channel: row.channel, ts: live.ts, text: next.text, blocks, mrkdwn: false })
+            } catch (error) {
+              if (error?.code !== "message_not_found" && error?.code !== "cant_update_message") throw error
+              const result = await post(row, next.text, blocks)
+              if (result?.ts) store.progressPosted(row.id, live.run, result.ts)
+            }
           } else {
             const result = await post(row, next.text, blocks)
-            store.progressPosted(row.id, live.run, result.ts)
+            if (result?.ts) store.progressPosted(row.id, live.run, result.ts)
           }
         })).catch(report)
       }, wait)

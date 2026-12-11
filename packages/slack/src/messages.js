@@ -25,6 +25,7 @@ export function markdownPages(text, limit = 3800) {
         if (space > n / 2) n = space + 1
       }
       if (/[\uD800-\uDBFF]/.test(rest[n - 1])) n--
+      if (n <= 0) n = 1
       page += rest.slice(0, n)
       rest = rest.slice(n)
       flush()
@@ -33,7 +34,7 @@ export function markdownPages(text, limit = 3800) {
     if (opens) { marker = fence[1]; opener = line.trimEnd() }
     if (closes) { marker = ""; opener = "" }
   }
-  if (page.trim()) flush()
+  if (page.trim() && (!opener || page !== `${opener}\n`)) flush()
   return pages
 }
 

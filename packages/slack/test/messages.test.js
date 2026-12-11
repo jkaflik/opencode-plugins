@@ -40,3 +40,13 @@ test("a rejected layout falls back to mrkdwn without re-posting earlier pages or
   await expect(publishReply("hello", async () => { attempts++; throw new Error("timeout") })).rejects.toThrow("timeout")
   expect(attempts).toBe(1)
 })
+
+test("markdownPages does not emit an empty trailing code block when a fenced line ends on a page boundary", () => {
+  const line = "x".repeat(30)
+  const pages = markdownPages(`\`\`\`txt\n${line}\n\`\`\``, 42)
+  expect(pages.length).toBeGreaterThanOrEqual(1)
+  for (const page of pages) {
+    expect(page).not.toBe("```txt\n\n```")
+    expect(page.replace(/^```txt\n|\n```$/g, "").length).toBeGreaterThan(0)
+  }
+})

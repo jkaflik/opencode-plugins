@@ -8,7 +8,9 @@ export function openStore(directory) {
   const file = join(directory, "bridge.sqlite")
   const db = new Database(file, { create: true, strict: true })
   chmodSync(file, 0o600)
-  db.exec(`PRAGMA busy_timeout=5000;
+  db.exec(`PRAGMA journal_mode=WAL;
+    PRAGMA synchronous=NORMAL;
+    PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, team TEXT, bot TEXT, channel TEXT, ts TEXT, owner TEXT,
       UNIQUE(team,bot,channel,ts));
@@ -64,9 +66,12 @@ export function openStore(directory) {
       db.run("DELETE FROM receipts WHERE created < unixepoch()-172800")
       return db.query("INSERT OR IGNORE INTO receipts VALUES (?,?,?,1,unixepoch())").run(id, session, ts).changes === 1
     },
+    reopenReceipt: id => db.query("UPDATE receipts SET pending=1 WHERE id=? AND pending=0").run(id).changes === 1,
     delivered: (session, id) => db.query("UPDATE receipts SET pending=2 WHERE session=? AND id=? AND pending=1").run(session, id),
     receiptTs: (session, id) => db.query("SELECT ts FROM receipts WHERE session=? AND id=? AND pending>0").get(session, id)?.ts,
     finishReceipts: (session, ts = null) => db.query("UPDATE receipts SET pending=0 WHERE session=? AND ((? IS NULL AND pending=2) OR (ts=? AND pending>0)) RETURNING ts").all(session, ts, ts),
+    pendingSessions: () => db.query("SELECT DISTINCT session FROM receipts WHERE pending>0").all().map(row => row.session),
+    finishAllReceipts: session => db.query("UPDATE receipts SET pending=0 WHERE session=? AND pending>0 RETURNING ts").all(session),
     progress: session => db.query("SELECT * FROM progress_notes WHERE session=?").get(session),
     progressList: () => db.query("SELECT * FROM progress_notes").all(),
     beginProgress: (session, run, started) => db.query("INSERT OR REPLACE INTO progress_notes VALUES (?,?,?,NULL)").run(session, run, started),
