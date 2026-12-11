@@ -71,16 +71,27 @@ export function createBridge({ store, config, identity, client, call, signal, tr
     const text = e.text.replaceAll(mention, "").replace(/<(https?:\/\/[^>|]+)\|([^>]+)>/g, "[$2]($1)")
       .replace(/<(https?:\/\/[^>]+)>/g, "$1").replace(/&(amp|lt|gt);/g, (_, entity) => ({ amp: "&", lt: "<", gt: ">" })[entity]).trim()
     if (!text || (!e.thread_ts && !mentioned)) return
-    return admit({ channel: e.channel, user: e.user, ts: e.ts, root: ts, text, start: mentioned })
+    const isReply = Boolean(e.thread_ts && e.thread_ts !== e.ts)
+    const replyToBot = isReply && e.parent_user_id === bot
+    return admit({ channel: e.channel, user: e.user, ts: e.ts, root: ts, text, start: mentioned || replyToBot, replyToBot, isReply })
   }
 
-  async function admit({ channel, user, root, ts, text, start }) {
+  async function admit({ channel, user, root, ts, text, start, replyToBot = false, isReply = false }) {
     const id = threadID(channel, root)
     await queue(id, async () => {
       signal.throwIfAborted()
       let row = store.thread(id)
+      let opening = null
       if (!row) {
-        if (!start) return
+        const tracked = isReply ? store.botPost(id) : null
+        const knownPost = tracked?.team === team && tracked.bot === bot && tracked.channel === channel && tracked.ts === root ? tracked : null
+        if (!start && !knownPost) return
+        if (knownPost?.text) opening = knownPost.text
+        else if (replyToBot) {
+          const page = await call("conversations.replies", { channel, ts: root, limit: 1 }).catch(() => null)
+          const rootMsg = page?.messages?.find(m => m.ts === root) ?? page?.messages?.[0]
+          if (rootMsg?.ts === root && typeof rootMsg.text === "string") opening = rootMsg.text
+        }
         // A caller-supplied ID also recovers a create that completed before the mapping was written.
         let session
         try { session = await client.session.get({ sessionID: id }, opts) }
@@ -93,6 +104,7 @@ export function createBridge({ store, config, identity, client, call, signal, tr
         if (session.id !== id || session.metadata?.slackThread !== `${team}/${bot}/${channel}/${root}`) throw new Error("Slack session identity mismatch")
         row = { id, team, bot, channel, ts: root, owner: user }
         store.bind(row)
+        if (knownPost) store.dropPost(id)
       }
       if (!active(row)) return
       if (!instructed.has(id)) {
@@ -106,7 +118,11 @@ export function createBridge({ store, config, identity, client, call, signal, tr
         indicator(row, () => call("reactions.add", { channel: row.channel, timestamp: ts, name: "eyes" }))
         indicator(row, () => call("assistant.threads.setStatus", { channel_id: row.channel, thread_ts: row.ts, status: "is working on your request…" }))
       }
-      const prompt = /^rich reply:\s*\S/i.test(text) ? `${text}\n\n${richInstructions}` : text
+      const excerpt = opening?.trim() ? Array.from(opening.trim()).slice(0, 2400).join("") : ""
+      const contextual = excerpt
+        ? `${text}\n\nYour opening Slack message in this thread:\n${excerpt.split("\n").map(line => `> ${line}`).join("\n")}`
+        : text
+      const prompt = /^rich reply:\s*\S/i.test(text) ? `${contextual}\n\n${richInstructions}` : contextual
       await client.session.prompt({ sessionID: id, id: messageID, text: prompt, metadata: { slackUser: user } }, opts)
     }).catch(async error => {
       if (signal.aborted) return
@@ -196,6 +212,9 @@ export function createBridge({ store, config, identity, client, call, signal, tr
     const row = await rootOf(context.sessionID)
     if (row && !active(row)) throw new Error("This Slack thread is no longer authorized.")
     return runSlackTool({ name, args, row, config, identity, authorize,
+      onPost({ channel, ts, text }) {
+        if (isTs(ts)) store.trackPost({ id: threadID(channel, ts), team, bot, channel, ts, text })
+      },
       call(method, body) {
         execution.throwIfAborted()
         return call(method, body, execution)

@@ -401,3 +401,57 @@ test("completion marks only delivered prompts and leaves later queued messages p
   expect(f.feedback.filter(c => c.body.name === "white_check_mark").map(c => c.body.timestamp)).toEqual([ts])
   expect(f.store.receiptTs(sessionID, f.prompts[1].id)).toBe(later)
 })
+
+test("replies to a channel post started by slack_post_message open a session with opening context without @mention", async () => {
+  const postTs = "1760000010.000001"
+  const f = fixture({ onCall(method) {
+    if (method === "chat.postMessage") return { ts: postTs }
+  } })
+  f.sessions.set("local", {})
+  const context = { sessionID: "local", signal: new AbortController().signal }
+  await f.bridge.tool("slack_post_message", { target: "C1", text: "Deploy finished.\nShould I run smoke tests?" }, context, () => {})
+  // Strangers still cannot start a session on the bot's post.
+  await f.send({ type: "message", thread_ts: postTs, ts: "1760000011.000002", text: "yes", user: "U3" })
+  expect(f.prompts).toBeEmpty()
+  // Allowed member replies without @mention (even without parent_user_id).
+  await f.send({ type: "message", thread_ts: postTs, ts: "1760000012.000003", text: "yes, run them", user: "U1" })
+  expect(f.prompts).toHaveLength(1)
+  expect(f.prompts[0].text).toContain("yes, run them")
+  expect(f.prompts[0].text).toContain("> Deploy finished.\n> Should I run smoke tests?")
+  // Follow-up reply continues the same session without repeating the opening quote.
+  await f.send({ type: "message", thread_ts: postTs, ts: "1760000013.000004", text: "and share logs", user: "U2" })
+  expect(f.prompts).toHaveLength(2)
+  expect(f.prompts[1].sessionID).toBe(f.prompts[0].sessionID)
+  expect(f.prompts[1].text).toBe("and share logs")
+  // No extra conversations.replies fetch was needed because the opening post was stored locally.
+  expect(f.calls.filter(c => c.method === "conversations.replies")).toBeEmpty()
+})
+
+test("replies with parent_user_id matching the bot start a session even for untracked bot posts and ignore human threads", async () => {
+  const botRoot = "1760000020.000001"
+  const humanRoot = "1760000030.000001"
+  const fallbackRoot = "1760000040.000001"
+  const f = fixture({ onCall(method, body) {
+    if (method === "conversations.replies" && body.ts === botRoot) {
+      return { messages: [{ ts: botRoot, user: "UB", text: "Nightly build failed on main." }] }
+    }
+    if (method === "conversations.replies" && body.ts === fallbackRoot) {
+      throw new Error("temporary slack error")
+    }
+  } })
+  // Reply to a human-started thread (even if the bot later posted inside it via slack_post_message) stays ignored.
+  f.sessions.set("local", {})
+  const context = { sessionID: "local", signal: new AbortController().signal }
+  await f.bridge.tool("slack_post_message", { target: "C1", timestamp: humanRoot, text: "FYI" }, context, () => {})
+  await f.send({ type: "message", thread_ts: humanRoot, ts: "1760000031.000002", parent_user_id: "U2", text: "thanks", user: "U1" })
+  expect(f.prompts).toBeEmpty()
+  // Reply to an older untracked bot post starts a session and fetches opening context.
+  await f.send({ type: "message", thread_ts: botRoot, ts: "1760000021.000002", parent_user_id: "UB", text: "investigate please", user: "U1" })
+  expect(f.prompts).toHaveLength(1)
+  expect(f.prompts[0].text).toContain("investigate please")
+  expect(f.prompts[0].text).toContain("> Nightly build failed on main.")
+  // If conversations.replies fails, the reply is still admitted without blocking.
+  await f.send({ type: "message", thread_ts: fallbackRoot, ts: "1760000041.000002", parent_user_id: "UB", text: "status?", user: "U1" })
+  expect(f.prompts).toHaveLength(2)
+  expect(f.prompts[1].text).toBe("status?")
+})
