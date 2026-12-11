@@ -25,11 +25,12 @@ export async function joinedChannel(call, channel, bot, allowsUser) {
   if (!(info.is_channel || info.is_group) || info.is_ext_shared !== false) return false
   if (typeof info.is_member === "boolean") return info.is_member
   let cursor
-  do {
+  for (let pages = 0; pages < 50; pages++) {
     const result = await call("conversations.members", { channel, limit: 200, ...(cursor ? { cursor } : {}) })
-    if (result.members.includes(bot)) return true
+    if ((result.members ?? []).includes(bot)) return true
     cursor = result.response_metadata?.next_cursor
-  } while (cursor)
+    if (!cursor) break
+  }
   return false
 }
 
