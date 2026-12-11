@@ -7,8 +7,9 @@ import { OpenCode } from "@opencode/client"
 import { Service, fallback } from "@opencode/client/service"
 import { createBridge, serialQueue } from "./bridge.js"
 import { runSocket, slackApi } from "./socket.js"
+import { slackDownload, slackUpload } from "./files.js"
 import { openStore } from "./store.js"
-import { validate } from "./settings.js"
+import { initial, validate } from "./settings.js"
 import { Slack } from "./rpc.js"
 import { progressTool } from "./progress.js"
 import { slackTools } from "./slack-tools.js"
@@ -38,6 +39,7 @@ function runtime() {
 
   function settings() {
     return { enabled: config.enabled, agent: config.agent, users: config.users, channels: config.channels,
+      allowAttachmentOnly: config.allowAttachmentOnly ?? initial.allowAttachmentOnly,
       revision: config.revision, hasAppToken: Boolean(config.appToken || process.env.SLACK_APP_TOKEN),
       hasBotToken: Boolean(config.botToken || process.env.SLACK_BOT_TOKEN), status }
   }
@@ -70,7 +72,9 @@ function runtime() {
                   botConnection = new AbortController()
                   const signal = AbortSignal.any([active, botConnection.signal])
                   bridge = createBridge({ store, config: snapshot, identity, client, signal, report, track,
-                    call: (method, body, execution = signal) => slackApi(method, botToken, body, execution) })
+                    call: (method, body, execution = signal) => slackApi(method, botToken, body, execution),
+                    download: (url, execution = signal, options) => slackDownload(url, botToken, execution, options),
+                    upload: (url, bytes, execution = signal) => slackUpload(url, bytes, execution) })
                   slackIdentity = identity
                   currentBridge = bridge
                 }
@@ -138,7 +142,9 @@ function runtime() {
               try {
                 const a = form.state.answer
                 await save({ enabled: a.enabled === true, agent: a.agent || "", users: a.users || "",
-                  channels: a.channels || "", revision: row.revision })
+                  channels: a.channels || "",
+                  ...(typeof a.allowAttachmentOnly === "boolean" ? { allowAttachmentOnly: a.allowAttachmentOnly } : {}),
+                  revision: row.revision })
               } catch (e) { text = `Slack settings not saved: ${e.message}` }
               await client.session.synthetic({ sessionID: row.session, text }, { signal })
             }
@@ -163,6 +169,9 @@ function runtime() {
       { type: "string", key: "users", title: "Allowed Slack member IDs", description: "Comma-separated. Empty denies everyone.", default: config.users },
       { type: "string", key: "channels", title: "Allowed channel IDs", description: "Empty allows joined channels and DMs with allowed members.", default: config.channels },
       { type: "string", key: "agent", title: "Agent ID for new threads", description: "Empty uses your OpenCode default.", default: config.agent },
+      { type: "boolean", key: "allowAttachmentOnly", title: "Allow attachment-only messages",
+        description: "Admit Slack messages with files or images and no text.",
+        default: config.allowAttachmentOnly ?? initial.allowAttachmentOnly },
     ] })
     store.addForm(form.id, sessionID, revision)
     watchForms()
@@ -171,9 +180,9 @@ function runtime() {
   watchForms()
   return {
     store, settings, save, configure, refs: 0,
-    async tool(name, args, context, authorize) {
+    async tool(name, args, context, authorize, authorizeFile) {
       if (!currentBridge) throw new Error("No active Slack connection.")
-      return currentBridge.tool(name, args, context, authorize)
+      return currentBridge.tool(name, args, context, authorize, authorizeFile)
     },
     async note(sessionID, text) {
       if (!currentBridge) throw new Error("No active Slack connection.")
@@ -213,10 +222,15 @@ export default Plugin.define({
         description: "Configure the Slack agent and access list", execute: ({ sessionID }) => shared.configure(sessionID) }))
       await ctx.tool.transform(editor => {
         for (const tool of slackTools) editor.add({ ...tool,
-          execute: (args, context) => shared.tool(tool.name, args, context, resource => ctx.permission.assert({
-            sessionID: context.sessionID, agent: context.agent, action: tool.name, resources: [resource],
-            source: { type: "tool", messageID: context.messageID, id: context.id },
-          })),
+          execute: (args, context) => shared.tool(tool.name, args, context,
+            resource => ctx.permission.assert({
+              sessionID: context.sessionID, agent: context.agent, action: tool.name, resources: [resource],
+              source: { type: "tool", messageID: context.messageID, id: context.id },
+            }),
+            filePath => ctx.permission.assert({
+              sessionID: context.sessionID, agent: context.agent, action: "read", resources: [filePath],
+              source: { type: "tool", messageID: context.messageID, id: context.id },
+            })),
         })
       })
       await ctx.tool.transform(editor => editor.add({ ...progressTool,

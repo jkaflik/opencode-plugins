@@ -37,8 +37,10 @@ try {
     if (e.type !== "rpc.unavailable") throw e
   }))
   assert.equal(settings.enabled, false)
-  const saved = await rpc.save({ enabled: false, users: "U123", channels: "C123", agent: "", revision: settings.revision })
+  assert.equal(settings.allowAttachmentOnly, true)
+  const saved = await rpc.save({ enabled: false, users: "U123", channels: "C123", agent: "", allowAttachmentOnly: false, revision: settings.revision })
   assert.equal(saved.users, "U123")
+  assert.equal(saved.allowAttachmentOnly, false)
   const session = await client.session.create({ id: "ses_0123456789abcdef0123456789ab", metadata: { slackThread: "test" } })
   assert.equal(session.metadata.slackThread, "test")
   const { createBridge } = await import("../src/bridge.js")
@@ -53,9 +55,12 @@ try {
   assert.ok(instructions.some(entry => entry.key === "slack-project" && entry.value.includes("slack_progress_note")))
   await client.session.command({ sessionID: session.id, name: "slack-settings", text: "" })
   const form = await until(async () => (await client.session.form.list({ sessionID: session.id }))[0])
-  await client.session.form.reply({ sessionID: session.id, formID: form.id, answer: { enabled: false, users: "U234" } })
+  await client.session.form.reply({ sessionID: session.id, formID: form.id, answer: { enabled: false, users: "U234", allowAttachmentOnly: true } })
   assert.ok(!(await client.session.form.list({ sessionID: session.id })).some(f => f.id === form.id))
-  await until(async () => (await rpc.settings({})).users === "U234")
+  await until(async () => {
+    const current = await rpc.settings({})
+    return current.users === "U234" && current.allowAttachmentOnly === true
+  })
   console.log("OK: plugin RPC, native session binding, web command, form submission and settings persistence")
 } finally {
   server.kill("SIGTERM")

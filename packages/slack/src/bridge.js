@@ -5,6 +5,7 @@ import { publishReply, richInstructions } from "./messages.js"
 import { createShortcut } from "./shortcut.js"
 import { createProgress } from "./progress.js"
 import { runSlackTool } from "./slack-tools.js"
+import { collectPromptFiles, normalizeSlackFiles } from "./files.js"
 
 const hash = (...parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 28)
 const isTs = ts => typeof ts === "string" && /^\d{10,}\.\d{6}$/.test(ts)
@@ -20,7 +21,7 @@ export function serialQueue() {
   }
 }
 
-export function createBridge({ store, config, identity, client, call, signal, track = task => task,
+export function createBridge({ store, config, identity, client, call, download, upload, signal, track = task => task,
   report = () => console.error("[slack-socket] Could not deliver a progress note.") }) {
   const { team, bot } = identity
   const queue = serialQueue()
@@ -32,6 +33,7 @@ export function createBridge({ store, config, identity, client, call, signal, tr
   })
   const progress = createProgress({ store, call, post, active, queue, signal, track, report })
   const instructed = new Set()
+  const promptFilesCache = new Map()
   const permits = (member, channel) => allows(config, member, channel)
   const threadID = (channel, root) => `ses_${hash(team, bot, channel, root)}`
   const { sendCard, resolveCard, interactive: cardAction } = createInteractions({ store, client, call, post, identity, active, queue, signal, permits })
@@ -61,23 +63,29 @@ export function createBridge({ store, config, identity, client, call, signal, tr
   async function incoming(payload) {
     const e = payload.event
     if (payload.team_id !== team || payload.is_ext_shared_channel || !e ||
-        !["message", "app_mention"].includes(e.type) || e.bot_id || e.subtype || e.user === bot ||
-        e.channel_type === "mpim" || !allows(config, e.user, e.channel) || !isTs(e.ts) || typeof e.text !== "string") return
+        !["message", "app_mention"].includes(e.type) || e.bot_id ||
+        (e.subtype && e.subtype !== "file_share") || e.user === bot ||
+        e.channel_type === "mpim" || !allows(config, e.user, e.channel) || !isTs(e.ts) ||
+        (e.text !== undefined && typeof e.text !== "string")) return
     if (payload.authorizations?.length && !payload.authorizations.some(a => a.user_id === bot)) return
     const ts = e.thread_ts ?? e.ts
     if (!isTs(ts)) return
+    const rawText = e.text ?? ""
     const mention = `<@${bot}>`
-    const mentioned = e.type === "app_mention" || e.text.includes(mention)
+    const mentioned = e.type === "app_mention" || rawText.includes(mention)
     const isDm = e.channel_type === "im" || isDirectMessage(e.channel)
-    const text = e.text.replaceAll(mention, "").replace(/<(https?:\/\/[^>|]+)\|([^>]+)>/g, "[$2]($1)")
+    const text = rawText.replaceAll(mention, "").replace(/<(https?:\/\/[^>|]+)\|([^>]+)>/g, "[$2]($1)")
       .replace(/<(https?:\/\/[^>]+)>/g, "$1").replace(/&(amp|lt|gt);/g, (_, entity) => ({ amp: "&", lt: "<", gt: ">" })[entity]).trim()
-    if (!text || (!e.thread_ts && !mentioned && !isDm)) return
+    const rawFiles = normalizeSlackFiles(e.files)
+    const allowAttachmentOnly = config.allowAttachmentOnly !== false
+    if (!e.thread_ts && !mentioned && !isDm) return
+    if (!text && (!allowAttachmentOnly || rawFiles.length === 0)) return
     const isReply = Boolean(e.thread_ts && e.thread_ts !== e.ts)
     const replyToBot = isReply && e.parent_user_id === bot
-    return admit({ channel: e.channel, user: e.user, ts: e.ts, root: ts, text, start: mentioned || isDm || replyToBot, replyToBot, isReply })
+    return admit({ channel: e.channel, user: e.user, ts: e.ts, root: ts, text, files: rawFiles, start: mentioned || isDm || replyToBot, replyToBot, isReply })
   }
 
-  async function admit({ channel, user, root, ts, text, start, replyToBot = false, isReply = false }) {
+  async function admit({ channel, user, root, ts, text, files: rawFiles = [], start, replyToBot = false, isReply = false }) {
     const id = threadID(channel, root)
     await queue(id, async () => {
       signal.throwIfAborted()
@@ -98,7 +106,8 @@ export function createBridge({ store, config, identity, client, call, signal, tr
         try { session = await client.session.get({ sessionID: id }, opts) }
         catch (error) {
           if (error._tag !== "SessionNotFoundError") throw error
-          session = await client.session.create({ id, title: `Slack · ${text.slice(0, 72)}`,
+          const titleSource = text || rawFiles[0]?.name || rawFiles[0]?.title || "Attachment"
+          session = await client.session.create({ id, title: `Slack · ${titleSource.slice(0, 72)}`,
             ...(config.agent ? { agent: config.agent } : {}),
             metadata: { slackThread: `${team}/${bot}/${channel}/${root}` } }, opts)
         }
@@ -119,12 +128,28 @@ export function createBridge({ store, config, identity, client, call, signal, tr
         indicator(row, () => call("reactions.add", { channel: row.channel, timestamp: ts, name: "eyes" }))
         indicator(row, () => call("assistant.threads.setStatus", { channel_id: row.channel, thread_ts: row.ts, status: "is working on your request…" }))
       }
+      let attached = promptFilesCache.get(messageID)
+      if (!attached || (attached.rawCount === 0 && rawFiles.length > 0)) {
+        attached = rawFiles.length && download
+          ? { ...(await collectPromptFiles(rawFiles, download, signal)), rawCount: rawFiles.length }
+          : { files: [], notes: rawFiles.length ? ["[Attachments omitted: file download is not configured]"] : [], rawCount: rawFiles.length }
+        if (promptFilesCache.size >= 256) promptFilesCache.delete(promptFilesCache.keys().next().value)
+        promptFilesCache.set(messageID, attached)
+      }
+      const baseText = [
+        text || (attached.files.length ? "User attached file(s) from Slack." : ""),
+        ...attached.notes,
+      ].filter(Boolean).join("\n\n")
       const excerpt = opening?.trim() ? Array.from(opening.trim()).slice(0, 2400).join("") : ""
       const contextual = excerpt
-        ? `${text}\n\nYour opening Slack message in this thread:\n${excerpt.split("\n").map(line => `> ${line}`).join("\n")}`
-        : text
+        ? `${baseText}\n\nYour opening Slack message in this thread:\n${excerpt.split("\n").map(line => `> ${line}`).join("\n")}`
+        : baseText
       const prompt = /^rich reply:\s*\S/i.test(text) ? `${contextual}\n\n${richInstructions}` : contextual
-      await client.session.prompt({ sessionID: id, id: messageID, text: prompt, metadata: { slackUser: user } }, opts)
+      await client.session.prompt({
+        sessionID: id, id: messageID, text: prompt,
+        ...(attached.files.length ? { files: attached.files } : {}),
+        metadata: { slackUser: user },
+      }, opts)
     }).catch(async error => {
       if (signal.aborted) return
       const row = store.thread(id)
@@ -207,12 +232,12 @@ export function createBridge({ store, config, identity, client, call, signal, tr
       for (const form of forms) await event({ type: "form.created", data: { form } })
     }
   }
-  async function tool(name, args, context, authorize) {
+  async function tool(name, args, context, authorize, authorizeFile) {
     const execution = AbortSignal.any([signal, context.signal])
     execution.throwIfAborted()
     const row = await rootOf(context.sessionID)
     if (row && !active(row)) throw new Error("This Slack thread is no longer authorized.")
-    return runSlackTool({ name, args, row, config, identity, authorize,
+    return runSlackTool({ name, args, row, config, identity, authorize, authorizeFile, signal: execution,
       onPost({ channel, ts, text }) {
         if (isTs(ts)) store.trackPost({ id: threadID(channel, ts), team, bot, channel, ts, text })
       },
@@ -220,6 +245,14 @@ export function createBridge({ store, config, identity, client, call, signal, tr
         execution.throwIfAborted()
         return call(method, body, execution)
       },
+      download: download && ((url, reqSignal, options) => {
+        execution.throwIfAborted()
+        return download(url, reqSignal ?? execution, options)
+      }),
+      upload: upload && ((url, bytes, reqSignal) => {
+        execution.throwIfAborted()
+        return upload(url, bytes, reqSignal ?? execution)
+      }),
     })
   }
   return { event, incoming, interactive, pending, tool, note: (sessionID, text) => progress.note(store.thread(sessionID), text) }

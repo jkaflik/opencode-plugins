@@ -1,4 +1,4 @@
-export const initial = { enabled: false, users: "", channels: "", agent: "", revision: 0 }
+export const initial = { enabled: false, users: "", channels: "", agent: "", allowAttachmentOnly: true, revision: 0 }
 
 export function ids(value) {
   return [...new Set(value.trim().split(/[\s,]+/).filter(Boolean))]
@@ -6,6 +6,9 @@ export function ids(value) {
 
 export function validate(input, stored, env = {}) {
   if (input.revision !== stored.revision) throw new Error("Settings changed. Reload before saving.")
+  if (input.allowAttachmentOnly !== undefined && typeof input.allowAttachmentOnly !== "boolean") {
+    throw new Error("Allow attachment-only messages must be a boolean.")
+  }
   const users = ids(input.users)
   const channels = ids(input.channels)
   if (users.some(id => !/^[UW][A-Z0-9]+$/.test(id))) throw new Error("Users: enter Slack member IDs starting with U or W.")
@@ -13,7 +16,9 @@ export function validate(input, stored, env = {}) {
   if (input.enabled && !users.length) throw new Error("Add at least one allowed Slack member.")
   const next = {
     enabled: input.enabled, users: users.join(", "), channels: channels.join(", "),
-    agent: input.agent.trim(), revision: stored.revision + 1,
+    agent: input.agent.trim(),
+    allowAttachmentOnly: input.allowAttachmentOnly ?? stored.allowAttachmentOnly ?? initial.allowAttachmentOnly,
+    revision: stored.revision + 1,
     appToken: input.appToken?.trim() || stored.appToken || "",
     botToken: input.botToken?.trim() || stored.botToken || "",
   }

@@ -18,8 +18,8 @@ export default Plugin.define({
           const api = ctx.client.rpc(Slack)
           const value = save ? await api.save(form()) : await api.settings({})
           setSaved(value)
-          const { enabled, users, channels, agent, revision } = value
-          setForm({ enabled, users, channels, agent, revision, appToken: "", botToken: "" })
+          const { enabled, users, channels, agent, allowAttachmentOnly, revision } = value
+          setForm({ enabled, users, channels, agent, allowAttachmentOnly, revision, appToken: "", botToken: "" })
           if (save) setNotice("Settings saved.")
         } catch (e) {
           setNotice(e instanceof Error ? e.message : "Could not reach OpenCode.")
@@ -49,6 +49,10 @@ export default Plugin.define({
                   disabled={busy()} onInput={value => setForm(f => ({ ...f, [key]: value }))} />
               </ui.SettingsRow>
             }}</For>
+            <ui.SettingsRow title="Attachment-only messages" description="Allow Slack messages with files or images and no text to start or continue a session.">
+              <ui.Switch label="Allow attachment-only messages" hideLabel checked={form().allowAttachmentOnly} disabled={busy()}
+                onChange={allowAttachmentOnly => setForm(f => ({ ...f, allowAttachmentOnly }))} />
+            </ui.SettingsRow>
           </Show>
           <ui.SettingsRow title="Apply settings" description="Reload reads the current connection status and discards unsaved edits.">
             <ui.Button disabled={busy()} onClick={() => void request()}>Reload</ui.Button>
