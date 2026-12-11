@@ -1,0 +1,12 @@
+{
+  "name": "opencode-plugins",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "bun test packages/slack/test packages/linear-agent/test packages/loom-bot packages/openbao",
+    "build:slack": "bun --cwd packages/slack run build"
+  }
+}

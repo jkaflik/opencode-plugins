@@ -1,0 +1,17 @@
+{
+  "display_information": { "name": "OpenCode Agent" },
+  "features": {
+    "bot_user": { "display_name": "OpenCode Agent", "always_online": false },
+    "shortcuts": [
+      { "type": "message", "name": "Ask OpenCode", "callback_id": "ask_opencode", "description": "Use this message as context and get an answer in its thread." }
+    ]
+  },
+  "oauth_config": {
+    "scopes": { "bot": ["app_mentions:read", "chat:write", "channels:history", "groups:history", "reactions:write", "commands", "channels:read", "groups:read"] }
+  },
+  "settings": {
+    "socket_mode_enabled": true,
+    "interactivity": { "is_enabled": true },
+    "event_subscriptions": { "bot_events": ["app_mention", "message.channels", "message.groups"] }
+  }
+}

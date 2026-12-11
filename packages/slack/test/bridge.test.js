@@ -1,0 +1,403 @@
+import { afterEach, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { createBridge } from "../src/bridge.js"
+import { openStore } from "../src/store.js"
+import { validate, initial } from "../src/settings.js"
+import { formPage, readPage } from "../src/forms.js"
+
+const cleanup = []
+afterEach(() => { while (cleanup.length) cleanup.pop()() })
+const ts = "1760000000.000001"
+
+function fixture({ onCall, content } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "slack-thread-"))
+  const store = openStore(dir)
+  const controller = new AbortController()
+  cleanup.push(() => { controller.abort(); store.close(); rmSync(dir, { recursive: true }) })
+  const calls = [], feedback = [], prompts = [], sessions = new Map(), decisions = [], replies = [], cancelled = []
+  const channel = { id: "C1", is_channel: true, is_member: true, is_ext_shared: false }
+  const form = { id: "form1", title: "Which folder?", fields: [{ key: "path", type: "string", required: true }] }
+  const client = {
+    session: {
+      get: async ({ sessionID }) => {
+        if (!sessions.has(sessionID)) throw { _tag: "SessionNotFoundError" }
+        return sessions.get(sessionID)
+      },
+      create: async input => {
+        if (sessions.has(input.id)) throw new Error("duplicate session")
+        sessions.set(input.id, input)
+        return input
+      },
+      instructions: { entry: { put: async () => {} } },
+      prompt: async input => prompts.push(input),
+      message: { get: async () => ({ content: content ?? [{ type: "reasoning", text: "private" }, { type: "text", text: "public" }] }) },
+      form: { get: async () => ({ ...form, state: { status: "pending" } }), reply: async input => replies.push(input), cancel: async input => cancelled.push(input) },
+    },
+    permission: { reply: async input => decisions.push(input), get: async () => ({ save: ["foo/*"] }) },
+  }
+  const config = { enabled: true, users: "U1, U2", channels: "C1", agent: "my-agent" }
+  const bridge = createBridge({ store, config, identity: { team: "T1", bot: "UB" }, client, signal: controller.signal,
+    call: async (method, body) => {
+      const log = /^(assistant\.|reactions\.)/.test(method) ? feedback : calls
+      log.push({ method, body })
+      const result = await onCall?.(method, body)
+      if (result !== undefined) return result
+      if (method === "conversations.info") return { channel }
+      if (method === "chat.getPermalink") return { permalink: "https://workspace.slack.com/archives/C1/p1760000001000012" }
+      return { ts: "1760000001.000012" }
+    } })
+  const send = overrides => bridge.incoming({ team_id: "T1",
+    event: { type: "app_mention", text: "<@UB> find my project", channel: "C1", ts, user: "U1", ...overrides } })
+  const click = (action, changes = {}) => bridge.interactive({ type: "block_actions", actions: [action], user: { id: "U2" },
+    team: { id: "T1" }, channel: { id: "C1" }, message: { ts: "1760000001.000012", thread_ts: ts }, ...changes })
+  return { bridge, config, store, calls, feedback, prompts, sessions, decisions, replies, cancelled, channel, form, send, click }
+}
+
+test("overlapping Slack deliveries reuse the same native admission ID; distinct roots are separate", async () => {
+  const f = fixture()
+  await Promise.all([f.send({}), f.send({ type: "message" })])
+  await f.send({ type: "message", thread_ts: ts, ts: "1760000001.000003", text: "continue", user: "U2" })
+  await f.send({ ts: "1760000002.000004" })
+  expect(f.sessions.size).toBe(2)
+  expect(f.prompts[1].id).toBe(f.prompts[0].id)
+  expect(f.prompts[2].id).not.toBe(f.prompts[0].id)
+  expect(f.prompts[2].sessionID).toBe(f.prompts[0].sessionID)
+  const session = f.sessions.get(f.prompts[0].sessionID)
+  expect(session.location).toBeUndefined()
+  expect(session.agent).toBe("my-agent")
+})
+
+test("local session reads a page of a linked thread and reacts to the linked reply", async () => {
+  const reply = "1760000002.000004"
+  const f = fixture({ onCall(method) {
+    if (method === "conversations.replies") return { messages: [{ user: "U1", ts: reply, text: "decision", files: ["omitted"] }], response_metadata: { next_cursor: "more" } }
+    if (method === "reactions.add") throw Object.assign(new Error(), { code: "already_reacted" })
+  } })
+  f.sessions.set("local", {})
+  const context = { sessionID: "local", signal: new AbortController().signal }
+  const resources = []
+  const allow = resource => resources.push(resource)
+  const target = `https://example.slack.com/archives/C1/p1760000002000004?thread_ts=${ts}`
+  const result = await f.bridge.tool("slack_read_thread", { target, cursor: "previous" }, context, allow)
+  expect(f.calls.at(-1)).toEqual({ method: "conversations.replies", body: { channel: "C1", ts, limit: 15, cursor: "previous" } })
+  expect(JSON.parse(result.content)).toEqual({ channel: "C1", messages: [{ ts: reply, author: "U1", text: "decision" }], next_cursor: "more" })
+  await f.bridge.tool("slack_add_reaction", { target, emoji: ":thumbsup:" }, context, allow)
+  expect(f.feedback.at(-1)).toEqual({ method: "reactions.add", body: { channel: "C1", timestamp: reply, name: "thumbsup" } })
+  expect(resources).toEqual(["T1/C1", "T1/C1"])
+})
+
+test("a child of a Slack session defaults to its thread; a named channel starts a separate post", async () => {
+  const f = fixture({ onCall(method, body) {
+    if (method === "users.conversations") return body.cursor ? { channels: [{ name: "releases", id: "C2" }] } :
+      { channels: [], response_metadata: { next_cursor: "page2" } }
+    if (method === "conversations.info" && body.channel === "C2") return { channel: { ...f.channel, id: "C2" } }
+  } })
+  f.config.channels = "C1, C2"
+  await f.send({})
+  f.sessions.set("child", { parentID: f.prompts[0].sessionID })
+  const context = { sessionID: "child", signal: new AbortController().signal }
+  const resources = []
+  const allow = resource => resources.push(resource)
+  await f.bridge.tool("slack_post_message", { text: "In thread" }, context, allow)
+  await f.bridge.tool("slack_post_message", { target: "#releases", text: "Released" }, context, allow)
+  const posts = f.calls.filter(c => c.method === "chat.postMessage")
+  expect(posts.map(p => [p.body.channel, p.body.thread_ts, p.body.text])).toEqual([["C1", ts, "In thread"], ["C2", undefined, "Released"]])
+  expect(resources).toEqual(["T1/C1", "T1/C2"])
+  await expect(f.bridge.tool("slack_read_thread", { target: "C2", timestamp: ts }, context, allow)).rejects.toThrow("cannot access")
+  f.config.users = "U2"
+  await expect(f.bridge.tool("slack_post_message", { target: "C2", text: "Denied" }, context, allow)).rejects.toThrow("no longer authorized")
+  expect(resources).toHaveLength(2)
+})
+
+test("tools enforce the allowlist, permission decision, bot membership, and cancellation before posting", async () => {
+  const f = fixture()
+  f.sessions.set("local", {})
+  const controller = new AbortController()
+  const context = { sessionID: "local", signal: controller.signal }
+  const post = (target, authorize = () => {}) => f.bridge.tool("slack_post_message", { target, text: "Test" }, context, authorize)
+  await expect(post(undefined)).rejects.toThrow("local session")
+  await expect(post("C2")).rejects.toThrow("cannot access")
+  await expect(post("C1", () => { throw new Error("Permission denied") })).rejects.toThrow("Permission denied")
+  expect(f.calls).toBeEmpty()
+  f.channel.is_member = false
+  await expect(post("C1")).rejects.toThrow("bot has joined")
+  f.channel.is_member = true
+  f.channel.is_ext_shared = true
+  await expect(post("C1")).rejects.toThrow("internal")
+  f.channel.is_ext_shared = false
+  await expect(post("C1", () => controller.abort())).rejects.toThrow()
+  expect(f.calls.map(c => c.method)).toEqual(["conversations.info", "conversations.info"])
+})
+
+async function beginRun(f, age = 10000) {
+  await f.send({})
+  const sessionID = f.prompts[0].sessionID
+  await f.bridge.event({ type: "session.execution.started", id: "run1", created: Date.now() - age, data: { sessionID } })
+  return sessionID
+}
+
+const finalReply = (f, sessionID) => f.bridge.event({ type: "session.step.ended",
+  data: { sessionID, assistantMessageID: "final", finish: "stop" } })
+
+test("quick replies suppress pending notes; ordinary tools and reasoning never become notes", async () => {
+  const f = fixture()
+  const sessionID = await beginRun(f, 0)
+  await f.bridge.note(sessionID, "Checking checkout latency.")
+  await f.bridge.event({ type: "session.tool.progress", data: { sessionID, metadata: { text: "ordinary tool output" } } })
+  await f.bridge.event({ type: "session.reasoning.delta", data: { sessionID, delta: "private" } })
+  await expect(async () => f.bridge.note("unbound", "wrong thread")).toThrow()
+  await expect(async () => f.bridge.note(sessionID, "step 1\nstep 2")).toThrow()
+  expect(f.calls).toBeEmpty()
+  await finalReply(f, sessionID)
+  expect(f.calls.map(c => [c.method, c.body.text])).toEqual([["chat.postMessage", "public"]])
+  expect(f.store.progress(sessionID)).toBeNull()
+})
+
+test("updates coalesce into one thread reply; the first final page replaces it and the rest are posted normally", async () => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const f = fixture({ content: [{ type: "text", text: "a".repeat(4500) }], onCall(method, body) {
+    if (method === "chat.postMessage") first.resolve()
+    if (method === "chat.update" && body.text === "Found a delay in confirmation.") second.resolve()
+  } })
+  const sessionID = await beginRun(f)
+  await f.bridge.note(sessionID, "Measuring checkout.")
+  await first.promise
+  await f.bridge.note(sessionID, "Checking the confirmation.")
+  await f.bridge.note(sessionID, "Found a delay in confirmation.")
+  await second.promise
+  await finalReply(f, sessionID)
+  await f.bridge.event({ type: "session.execution.succeeded", data: { sessionID } })
+  expect(f.calls.map(c => c.method)).toEqual(["chat.postMessage", "chat.update", "chat.update", "chat.postMessage"])
+  expect(f.calls[0].body.blocks[0].type).toBe("context")
+  expect(f.calls[0].body.thread_ts).toBe(ts)
+  expect(f.calls[1].body.ts).toBe(f.calls[2].body.ts)
+  expect(f.calls[2].body.blocks[0].type).toBe("markdown")
+  expect(f.calls[2].body.text + f.calls[3].body.text).toBe("a".repeat(4500))
+  expect(f.calls[3].body.thread_ts).toBe(ts)
+})
+
+test("a terminal event arriving while the first note is posting edits that note, even on failure or interruption", async () => {
+  for (const reason of ["failed", "interrupted", "succeeded"]) {
+    const posting = Promise.withResolvers(), release = Promise.withResolvers()
+    const f = fixture({ async onCall(method) {
+      if (method === "chat.postMessage") { posting.resolve(); await release.promise }
+    } })
+    const sessionID = await beginRun(f)
+    await f.bridge.note(sessionID, "Checking the payment.")
+    await posting.promise
+    const done = f.bridge.event({ type: `session.execution.${reason}`, data: { sessionID } })
+    release.resolve()
+    await done
+    expect(f.calls.map(c => c.method)).toEqual(["chat.postMessage", "chat.update"])
+    expect(f.calls[1].body.blocks).toEqual([])
+    expect(f.store.progress(sessionID)).toBeNull()
+  }
+})
+
+test("a rejected final layout retries on the existing note; a deleted note falls back to a normal final reply", async () => {
+  for (const code of ["invalid_blocks", "message_not_found"]) {
+    const posted = Promise.withResolvers()
+    let rejectOnce = true
+    const f = fixture({ onCall(method) {
+      if (method === "chat.postMessage") posted.resolve()
+      if (method === "chat.update" && rejectOnce) { rejectOnce = false; throw Object.assign(new Error(), { code }) }
+    } })
+    const sessionID = await beginRun(f)
+    await f.bridge.note(sessionID, "Inspecting the configuration.")
+    await posted.promise
+    await finalReply(f, sessionID)
+    expect(f.calls.map(c => c.method)).toEqual(["chat.postMessage", "chat.update", code === "invalid_blocks" ? "chat.update" : "chat.postMessage"])
+    expect(f.calls[2].body.text).toBe("public")
+    if (code === "invalid_blocks") expect(f.calls[2].body.blocks).toEqual([])
+    expect(f.store.progress(sessionID)).toBeNull()
+  }
+})
+
+test("strangers, bots, other channels and replies to unrelated threads never start sessions", async () => {
+  const f = fixture()
+  for (const input of [{ user: "U3" }, { channel: "C2" }, { channel: "D1" }, { bot_id: "B1" }, { subtype: "message_changed" },
+    { type: "message", thread_ts: ts, text: "unrelated" }]) await f.send(input)
+  expect(f.prompts).toHaveLength(0)
+})
+
+test("permission in a child session routes to the root and buttons check current user, channel and card", async () => {
+  const f = fixture()
+  await f.send({})
+  f.sessions.set("child", { parentID: f.prompts[0].sessionID })
+  await f.bridge.event({ type: "permission.asked", data: { sessionID: "child", id: "p1", action: "edit", resources: ["/src/app"] } })
+  const { body } = f.calls[0]
+  expect(body.thread_ts).toBe(ts)
+  const allow = body.blocks.at(-1).elements[0]
+  await f.click(allow, { user: { id: "U3" } })
+  await f.click(allow, { channel: { id: "C2" } })
+  await f.click(allow, { message: { ts: "wrong", thread_ts: ts } })
+  expect(f.decisions).toEqual([])
+  await f.click(allow)
+  expect(f.decisions).toEqual([{ sessionID: "child", requestID: "p1", decision: "once" }])
+  await f.bridge.event({ type: "permission.replied", data: { sessionID: "child", requestID: "p1", reply: "once" } })
+  await f.click(allow)
+  expect(f.decisions).toHaveLength(1)
+})
+
+test("Slack modal replies use the server's stored request and do not become conversation prompts", async () => {
+  const f = fixture()
+  await f.send({})
+  const sessionID = f.prompts[0].sessionID
+  await f.bridge.event({ type: "form.created", data: { form: { ...f.form, sessionID } } })
+  const action = f.calls[0].body.blocks.at(-1).elements[0]
+  await f.click(action, { trigger_id: "trigger" })
+  const view = f.calls[1].body.view
+  view.state = { values: { "0": { answer: { value: "/project" } } } }
+  const submit = user => f.bridge.interactive({ type: "view_submission", team: { id: "T1" }, user: { id: user }, view })
+  await submit("U3")
+  expect(f.replies).toHaveLength(0)
+  await submit("U1") // allowed, but not the member who opened the modal
+  expect(f.replies).toHaveLength(0)
+  await submit("U2")
+  expect(f.replies).toEqual([{ sessionID, formID: f.form.id, answer: { path: "/project" } }])
+  expect(f.prompts).toHaveLength(1)
+})
+
+test("final text stays in the bound thread; unrelated sessions and reasoning are never forwarded", async () => {
+  const f = fixture()
+  await f.send({})
+  const send = sessionID => f.bridge.event({ type: "session.step.ended", data: { sessionID, assistantMessageID: "m", finish: "stop" } })
+  await send("unrelated")
+  await send(f.prompts[0].sessionID)
+  expect(f.calls).toHaveLength(1)
+  expect(f.calls[0].body.text).toBe("public")
+  expect(f.calls[0].body.blocks).toEqual([{ type: "markdown", text: "public" }])
+  expect(f.calls[0].body.thread_ts).toBe(ts)
+})
+
+test("Slack selections return native field types and never guess conditional answers", () => {
+  const fields = [{ type: "boolean", key: "ok" }, { type: "multiselect", key: "files", options: [{ label: "A", value: "a" }] }]
+  const form = { title: "Review", fields }
+  const page = formPage(form, "ticket")
+  expect(page.view.blocks[0].element.type).toBe("radio_buttons")
+  expect(readPage(page, { 0: { answer: { selected_option: { value: "1" } } },
+    1: { answer: { selected_options: [{ value: "0" }] } } }).answer).toEqual({ ok: false, files: ["a"] })
+  expect(() => formPage({ ...form, fields: [{ ...fields[0], when: [{}] }] }, "ticket")).toThrow()
+})
+
+test("configuration fails closed and never overwrites newer edits or clears saved tokens on blank input", () => {
+  const env = { SLACK_APP_TOKEN: "xapp-test", SLACK_BOT_TOKEN: "xoxb-test" }
+  expect(() => validate({ ...initial, enabled: true }, initial, env)).toThrow("allowed")
+  const saved = validate({ ...initial, enabled: true, users: "U1", appToken: "xapp-first" }, initial, env)
+  expect(() => validate(initial, saved, env)).toThrow("Reload")
+  expect(validate({ ...saved, appToken: "" }, saved, env).appToken).toBe("xapp-first")
+})
+
+async function openShortcut(f, changes = {}) {
+  await f.bridge.interactive({ type: "message_action", callback_id: "ask_opencode", user: { id: "U1" },
+    team: { id: "T1" }, channel: { id: "C1" }, trigger_id: "trigger", message: { ts: "1760000001.000007",
+      thread_ts: ts, text: "Checkout took 12 seconds", user: "U3" }, ...changes })
+  return f.calls.at(-1).body.view
+}
+
+function shortcutSubmission(view, choice = "plan", text = "") {
+  return { type: "view_submission", team: { id: "T1" }, user: { id: "U1" }, view: { ...view, id: "V1",
+    state: { values: { task: { choice: { selected_option: { value: choice } } }, details: { text: { value: text } } } } } }
+}
+
+test("message shortcut shows the selected quote, validates in the modal, and repeated submits create one task in the original thread", async () => {
+  const f = fixture()
+  const view = await openShortcut(f)
+  expect(f.calls[0].method).toBe("views.open")
+  expect(JSON.stringify(view.blocks)).toContain("Checkout took 12 seconds")
+  expect(f.prompts).toBeEmpty()
+  const acks = []
+  await f.bridge.interactive(shortcutSubmission(view, "custom"), reply => acks.push(reply))
+  expect(acks[0].response_action).toBe("errors")
+  const submit = () => f.bridge.interactive(shortcutSubmission(view, "custom", "Why is checkout slow?"), reply => acks.push(reply))
+  await Promise.all([submit(), submit()])
+  expect(acks.at(-1).response_action).toBe("update")
+  expect(f.prompts).toHaveLength(1)
+  expect(f.prompts[0].text).toContain("Why is checkout slow?")
+  expect(f.prompts[0].text).toContain("> Checkout took 12 seconds")
+  expect(f.prompts[0].metadata.slackUser).toBe("U1")
+  expect(f.calls.filter(c => c.method === "chat.postMessage").map(c => [c.body.channel, c.body.thread_ts])).toEqual([["C1", ts]])
+  expect(f.calls.at(-1).body.view.blocks.at(-1).elements[0].text.text).toBe("Go to thread")
+  await f.send({ type: "message", thread_ts: ts, ts: "1760000002.000011", text: "continue" })
+  expect(f.prompts[1].sessionID).toBe(f.prompts[0].sessionID)
+})
+
+test("shortcut declines other members, revoked owners, unjoined channels, group DMs and Slack Connect", async () => {
+  const f = fixture()
+  expect((await openShortcut(f, { user: { id: "U3" } })).submit).toBeUndefined()
+  const view = await openShortcut(f)
+  await f.bridge.interactive({ ...shortcutSubmission(view), user: { id: "U2" } })
+  await f.bridge.interactive({ ...shortcutSubmission(view), team: { id: "T2" } })
+  expect(f.calls.filter(c => c.method === "conversations.info")).toBeEmpty()
+  for (const flags of [{ is_member: false }, { is_ext_shared: true }, { is_mpim: true }]) {
+    const snapshot = { ...f.channel }
+    Object.assign(f.channel, flags)
+    await f.bridge.interactive(shortcutSubmission(await openShortcut(f)))
+    Object.assign(f.channel, snapshot, { is_mpim: false })
+  }
+  expect(f.prompts).toBeEmpty()
+  expect(f.calls.filter(c => c.method === "chat.postMessage")).toBeEmpty()
+  await f.send({ user: "U2" })
+  f.config.users = "U1"
+  await f.bridge.interactive(shortcutSubmission(view))
+  expect(f.prompts).toHaveLength(1)
+})
+
+test("a one-click answer delivers a typed value; resolved and dismissed cards lose their buttons", async () => {
+  const f = fixture()
+  f.form.fields = [{ type: "boolean", key: "proceed", required: true }]
+  await f.send({})
+  const sessionID = f.prompts[0].sessionID
+  const ask = () => f.bridge.event({ type: "form.created", data: { form: { ...f.form, sessionID } } })
+  await ask()
+  const buttons = f.calls[0].body.blocks.at(-1).elements
+  await f.click(buttons[1])
+  expect(f.replies).toEqual([{ sessionID, formID: "form1", answer: { proceed: false } }])
+  await f.bridge.event({ type: "form.replied", data: { sessionID, id: "form1" } })
+  expect(f.calls.at(-1).method).toBe("chat.update")
+  expect(f.calls.at(-1).body.blocks.some(b => b.type === "actions")).toBe(false)
+  f.form.id = "form2"
+  await ask()
+  await f.click(f.calls.at(-1).body.blocks.at(-1).elements.at(-1))
+  expect(f.cancelled).toEqual([{ sessionID, formID: "form2" }])
+})
+
+test("conditional modal validates on submit, advances only once and keeps earlier typed answers", async () => {
+  const f = fixture()
+  f.form.fields = [{ type: "integer", key: "count", minimum: 1, required: true },
+    { type: "string", key: "detail", required: true, when: [{ key: "count", op: "eq", value: 2 }] }]
+  await f.send({})
+  const sessionID = f.prompts[0].sessionID
+  await f.bridge.event({ type: "form.created", data: { form: { ...f.form, sessionID } } })
+  await f.click(f.calls[0].body.blocks.at(-1).elements[0], { trigger_id: "trigger" })
+  const firstView = f.calls[1].body.view
+  const submit = async (view, values) => {
+    const acks = []
+    await f.bridge.interactive({ type: "view_submission", team: { id: "T1" }, user: { id: "U2" },
+      view: { ...view, state: { values } } }, reply => acks.push(reply))
+    return acks[0]
+  }
+  expect((await submit(firstView, { 0: { answer: { value: "bad" } } })).response_action).toBe("errors")
+  const next = await submit(firstView, { 0: { answer: { value: "2" } } })
+  expect(next.response_action).toBe("update")
+  expect(next.view.blocks[0].block_id).toBe("1")
+  await submit(firstView, { 0: { answer: { value: "3" } } })
+  expect(f.replies).toBeEmpty()
+  await submit(next.view, { 1: { answer: { value: "two items" } } })
+  expect(f.replies[0].answer).toEqual({ count: 2, detail: "two items" })
+})
+
+test("completion marks only delivered prompts and leaves later queued messages pending", async () => {
+  const f = fixture()
+  await f.send({})
+  const sessionID = f.prompts[0].sessionID
+  await f.bridge.event({ type: "session.inbox.delivered", data: { sessionID, inboxID: f.prompts[0].id } })
+  const later = "1760000003.000004"
+  await f.send({ thread_ts: ts, ts: later, text: "queued" })
+  await f.bridge.event({ type: "session.execution.succeeded", data: { sessionID } })
+  await new Promise(resolve => setImmediate(resolve))
+  expect(f.feedback.filter(c => c.body.name === "white_check_mark").map(c => c.body.timestamp)).toEqual([ts])
+  expect(f.store.receiptTs(sessionID, f.prompts[1].id)).toBe(later)
+})
