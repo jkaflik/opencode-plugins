@@ -30,7 +30,7 @@ export function openStore(directory) {
   }
   expire()
   return {
-    settings: () => JSON.parse(db.query("SELECT value FROM settings WHERE id=1").get()?.value ?? JSON.stringify(initial)),
+    settings: () => ({ ...initial, ...JSON.parse(db.query("SELECT value FROM settings WHERE id=1").get()?.value ?? "{}") }),
     save: config => db.query("INSERT OR REPLACE INTO settings VALUES (1,?)").run(JSON.stringify(config)),
     thread: id => db.query("SELECT * FROM threads WHERE id=?").get(id),
     bind: row => db.query("INSERT OR IGNORE INTO threads VALUES (?,?,?,?,?,?)").run(row.id, row.team, row.bot, row.channel, row.ts, row.owner),

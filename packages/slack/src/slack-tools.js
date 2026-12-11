@@ -1,5 +1,6 @@
 import { allows, allowsChannel } from "./settings.js"
 import { joinedChannel } from "./shortcut.js"
+import { collectThreadFiles, normalizeSlackFiles, uploadLocalFiles } from "./files.js"
 
 const target = { type: "string", minLength: 1, description: "Slack message permalink, channel ID, or #channel-name. Omit in a Slack session to use its thread." }
 const timestamp = { type: "string", pattern: "^\\d{10,}\\.\\d{6}$", description: "Message timestamp (thread root for reading or posting). Omit when using a permalink." }
@@ -8,13 +9,20 @@ const input = (properties, required = []) => ({ type: "object", properties: { ta
 export const slackTools = [
   {
     name: "slack_read_thread",
-    description: "Read a page of quoted Slack messages. In a Slack session, read only its channel. Pass next_cursor as cursor to continue.",
+    description: "Read a page of quoted Slack messages and any attached files. In a Slack session, read only its channel. Pass next_cursor as cursor to continue.",
     input: input({ cursor: { type: "string", minLength: 1 } }),
   },
   {
     name: "slack_post_message",
-    description: "Publish a separate plain-text message. An explicit channel without a timestamp starts a new post. A permalink targets its thread. The final answer in a Slack session is posted automatically; do not send it again.",
-    input: input({ text: { type: "string", minLength: 1, maxLength: 4000 } }, ["text"]),
+    description: "Publish a separate plain-text message and/or attach local files. An explicit channel without a timestamp starts a new post. A permalink targets its thread. The final answer in a Slack session is posted automatically; do not send it again.",
+    input: input({
+      text: { type: "string", maxLength: 4000 },
+      files: {
+        type: "array", minItems: 1, maxItems: 10,
+        description: "Optional local file paths on disk to upload and attach to the Slack message.",
+        items: { type: "string", minLength: 1 },
+      },
+    }),
   },
   {
     name: "slack_add_reaction",
@@ -52,7 +60,7 @@ async function resolveTarget(call, target, row) {
   return { channel: path[1], message, root }
 }
 
-export async function runSlackTool({ name, args, row, config, identity, call, authorize, onPost }) {
+export async function runSlackTool({ name, args, row, config, identity, call, download, upload, authorize, authorizeFile, onPost, signal }) {
   const destination = await resolveTarget(call, args.target, row)
   const { channel } = destination
   if (!allowsChannel(config, channel) || (name === "slack_read_thread" && row && row.channel !== channel)) {
@@ -70,11 +78,38 @@ export async function runSlackTool({ name, args, row, config, identity, call, au
   switch (name) {
     case "slack_read_thread": {
       const page = await call("conversations.replies", { channel, ts, limit: 15, ...(args.cursor ? { cursor: args.cursor } : {}) })
-      const messages = page.messages.map(({ ts, user, bot_id, text }) => ({ ts, author: user ?? bot_id, text: text ?? "" }))
-      return { content: JSON.stringify({ channel, messages, next_cursor: page.response_metadata?.next_cursor || null }) }
+      const rawMessages = page.messages ?? []
+      const hasDownloadable = rawMessages.some(message => normalizeSlackFiles(message.files).length > 0)
+      if (!hasDownloadable || !download) {
+        const messages = rawMessages.map(({ ts, user, bot_id, text }) => ({ ts, author: user ?? bot_id, text: text ?? "" }))
+        return { content: JSON.stringify({ channel, messages, next_cursor: page.response_metadata?.next_cursor || null }) }
+      }
+      const { messages, attachments } = await collectThreadFiles(rawMessages, download, signal)
+      const json = JSON.stringify({ channel, messages, next_cursor: page.response_metadata?.next_cursor || null })
+      return { content: attachments.length ? [{ type: "text", text: json }, ...attachments] : json }
     }
     case "slack_post_message": {
-      if (!args.text.trim()) throw new Error("Provide a non-empty Slack message.")
+      const hasText = Boolean(args.text?.trim())
+      const filePaths = args.files ?? []
+      if (args.files !== undefined && !Array.isArray(args.files)) throw new Error("files must be an array of local file paths.")
+      if (!hasText && !filePaths.length) throw new Error("Provide a non-empty Slack message or at least one file.")
+      if (filePaths.length) {
+        if (!upload) throw new Error("Slack file upload is not configured.")
+        const result = await uploadLocalFiles({
+          filePaths,
+          channel,
+          ts,
+          text: hasText ? args.text : undefined,
+          call,
+          upload,
+          authorizeFile,
+          signal,
+        })
+        if (!ts && result.ts) onPost?.({ channel, ts: result.ts, text: hasText ? args.text : "" })
+        return {
+          content: `Posted ${result.count} file(s) to ${channel}${result.ts ? ` (timestamp ${result.ts})` : ts ? ` (thread ${ts})` : ""}.`,
+        }
+      }
       const posted = await call("chat.postMessage", { channel, ...(ts ? { thread_ts: ts } : {}),
         text: args.text, mrkdwn: false, link_names: false, unfurl_links: false, unfurl_media: false })
       if (!ts && posted?.ts) onPost?.({ channel, ts: posted.ts, text: args.text })

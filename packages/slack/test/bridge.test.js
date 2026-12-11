@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { createBridge } from "../src/bridge.js"
@@ -11,7 +11,7 @@ const cleanup = []
 afterEach(() => { while (cleanup.length) cleanup.pop()() })
 const ts = "1760000000.000001"
 
-function fixture({ onCall, content } = {}) {
+function fixture({ onCall, content, download, upload } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "slack-thread-"))
   const store = openStore(dir)
   const controller = new AbortController()
@@ -37,8 +37,9 @@ function fixture({ onCall, content } = {}) {
     },
     permission: { reply: async input => decisions.push(input), get: async () => ({ save: ["foo/*"] }) },
   }
-  const config = { enabled: true, users: "U1, U2", channels: "C1", agent: "my-agent" }
+  const config = { enabled: true, users: "U1, U2", channels: "C1", agent: "my-agent", allowAttachmentOnly: true }
   const bridge = createBridge({ store, config, identity: { team: "T1", bot: "UB" }, client, signal: controller.signal,
+    download, upload,
     call: async (method, body) => {
       const log = /^(assistant\.|reactions\.)/.test(method) ? feedback : calls
       log.push({ method, body })
@@ -52,7 +53,7 @@ function fixture({ onCall, content } = {}) {
     event: { type: "app_mention", text: "<@UB> find my project", channel: "C1", ts, user: "U1", ...overrides } })
   const click = (action, changes = {}) => bridge.interactive({ type: "block_actions", actions: [action], user: { id: "U2" },
     team: { id: "T1" }, channel: { id: "C1" }, message: { ts: "1760000001.000012", thread_ts: ts }, ...changes })
-  return { bridge, config, store, calls, feedback, prompts, sessions, decisions, replies, cancelled, channel, form, send, click }
+  return { bridge, config, store, dir, calls, feedback, prompts, sessions, decisions, replies, cancelled, channel, form, send, click }
 }
 
 test("overlapping Slack deliveries reuse the same native admission ID; distinct roots are separate", async () => {
@@ -511,4 +512,177 @@ test("Slack tools support allowed 1:1 DMs and reject DMs with disallowed, delete
   for (const denied of ["D3", "D4", "D5"]) {
     await expect(f.bridge.tool("slack_post_message", { target: denied, text: "nope" }, context, () => {})).rejects.toThrow("allowed DM")
   }
+})
+
+test("incoming Slack files and attachment-only messages pass inline files to OpenCode and respect allowAttachmentOnly", async () => {
+  const downloads = []
+  const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const f = fixture({
+    download: async url => {
+      downloads.push(url)
+      if (url.endsWith("/fail.png")) throw new Error("download error")
+      return { bytes: pngBytes, mime: "image/png" }
+    },
+  })
+  const fileObj = { id: "F1", name: "screen.png", mimetype: "image/png", size: pngBytes.length, url_private_download: "https://files.slack.com/files-pri/T1/screen.png" }
+
+  // Overlapping app_mention + message.channels for the same message downloads once and forwards inline file.
+  await Promise.all([
+    f.send({ text: "<@UB> inspect this", files: [fileObj] }),
+    f.send({ type: "message", text: "<@UB> inspect this", files: [fileObj] }),
+  ])
+  expect(downloads).toEqual(["https://files.slack.com/files-pri/T1/screen.png"])
+  expect(f.prompts[0].files).toEqual([{
+    uri: `data:image/png;base64,${pngBytes.toString("base64")}`,
+    source: { type: "inline" },
+    name: "screen.png",
+  }])
+  expect(f.prompts[1].files).toEqual(f.prompts[0].files)
+
+  // Attachment-only message in thread (file_share subtype) is admitted when allowAttachmentOnly is true (default).
+  const shot2 = { id: "F2", name: "only.png", mimetype: "image/png", size: pngBytes.length, url_private_download: "https://files.slack.com/files-pri/T1/only.png" }
+  await f.send({ type: "message", subtype: "file_share", thread_ts: ts, ts: "1760000001.000009", text: "", files: [shot2] })
+  expect(f.prompts).toHaveLength(3)
+  expect(f.prompts[2].text).toBe("User attached file(s) from Slack.")
+  expect(f.prompts[2].files).toHaveLength(1)
+
+  // Top-level channel message with attachment-only and no @mention is still ignored.
+  await f.send({ type: "message", subtype: "file_share", ts: "1760000002.000009", text: "", files: [shot2] })
+  expect(f.prompts).toHaveLength(3)
+
+  // Oversized, unavailable, and failed attachments produce notes without dropping the message.
+  await f.send({
+    thread_ts: ts, ts: "1760000003.000009", text: "check these",
+    files: [
+      { id: "F3", name: "huge.bin", mimetype: "application/octet-stream", size: 25 * 1024 * 1024, url_private_download: "https://files.slack.com/files-pri/T1/huge.bin" },
+      { id: "F4", name: "deleted.png", mode: "tombstone" },
+      { id: "F5", name: "fail.png", mimetype: "image/png", size: 10, url_private_download: "https://files.slack.com/files-pri/T1/fail.png" },
+    ],
+  })
+  expect(f.prompts).toHaveLength(4)
+  expect(f.prompts[3].files).toBeUndefined()
+  expect(f.prompts[3].text).toContain("huge.bin")
+  expect(f.prompts[3].text).toContain("deleted.png")
+  expect(f.prompts[3].text).toContain("fail.png")
+
+  // When allowAttachmentOnly is false, attachment-only messages (including DMs and @mentions) are ignored.
+  f.config.allowAttachmentOnly = false
+  f.config.channels = ""
+  await f.send({ type: "message", channel: "D1", channel_type: "im", ts: "1760000004.000009", text: "", files: [shot2] })
+  await f.send({ ts: "1760000005.000009", text: "<@UB>", files: [shot2] })
+  expect(f.prompts).toHaveLength(4)
+})
+
+test("slack_read_thread downloads image and text attachments and skips unsupported binary previews", async () => {
+  const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const logBytes = Buffer.from("ERROR timeout on checkout\n")
+  const zipBytes = Buffer.from([80, 75, 3, 4])
+  const f = fixture({
+    onCall(method) {
+      if (method === "conversations.replies") {
+        return {
+          messages: [{
+            user: "U1", ts, text: "see attached",
+            files: [
+              { id: "F1", name: "screen.png", mimetype: "image/png", size: pngBytes.length, url_private_download: "https://files.slack.com/files-pri/T1/screen.png" },
+              { id: "F2", name: "app.log", mimetype: "text/plain", size: logBytes.length, url_private_download: "https://files.slack.com/files-pri/T1/app.log" },
+              { id: "F3", name: "bundle.zip", mimetype: "application/zip", size: zipBytes.length, url_private_download: "https://files.slack.com/files-pri/T1/bundle.zip" },
+            ],
+          }],
+        }
+      }
+    },
+    download: async url => {
+      if (url.endsWith("screen.png")) return { bytes: pngBytes, mime: "image/png" }
+      if (url.endsWith("app.log")) return { bytes: logBytes, mime: "text/plain" }
+      return { bytes: zipBytes, mime: "application/zip" }
+    },
+  })
+  f.sessions.set("local", {})
+  const result = await f.bridge.tool("slack_read_thread", { target: "C1", timestamp: ts }, { sessionID: "local", signal: new AbortController().signal }, () => {})
+  expect(Array.isArray(result.content)).toBe(true)
+  expect(result.content[0].type).toBe("text")
+  const parsed = JSON.parse(result.content[0].text)
+  expect(parsed.messages[0].files).toEqual([
+    { id: "F1", name: "screen.png", mimetype: "image/png", size: pngBytes.length, status: "attached" },
+    { id: "F2", name: "app.log", mimetype: "text/plain", size: logBytes.length, status: "attached" },
+    { id: "F3", name: "bundle.zip", mimetype: "application/zip", size: zipBytes.length, status: "skipped", reason: "unsupported preview format (application/zip)" },
+  ])
+  expect(result.content[1]).toEqual({
+    type: "file",
+    uri: `data:image/png;base64,${pngBytes.toString("base64")}`,
+    mime: "image/png",
+    name: "screen.png",
+  })
+  expect(result.content[2]).toEqual({
+    type: "text",
+    text: "--- Attachment: app.log (text/plain) ---\nERROR timeout on checkout\n",
+  })
+})
+
+test("slack_post_message uploads local files, checks file read permissions, and tracks new bot threads", async () => {
+  const uploadedPayloads = []
+  const filePostTs = "1760000090.000001"
+  const f = fixture({
+    onCall(method, body) {
+      if (method === "files.getUploadURLExternal") {
+        return { upload_url: `https://files.slack.com/upload/v1/${body.filename}`, file_id: `F_${body.filename}` }
+      }
+      if (method === "files.completeUploadExternal") {
+        return { files: [{ id: body.files[0].id, shares: { public: { [body.channel_id]: [{ ts: filePostTs }] } } }] }
+      }
+    },
+    upload: async (url, bytes) => { uploadedPayloads.push({ url, bytes: Buffer.from(bytes) }) },
+  })
+  const chartPath = join(f.dir, "chart.png")
+  const emptyPath = join(f.dir, "empty.txt")
+  writeFileSync(chartPath, Buffer.from([137, 80, 78, 71]))
+  writeFileSync(emptyPath, Buffer.alloc(0))
+
+  f.sessions.set("local", {})
+  const context = { sessionID: "local", signal: new AbortController().signal }
+  const fileReads = []
+
+  // Rejects empty message without files, missing files, 0-byte files, and denied read permissions.
+  await expect(f.bridge.tool("slack_post_message", { target: "C1" }, context, () => {})).rejects.toThrow("Provide a non-empty")
+  await expect(f.bridge.tool("slack_post_message", { target: "C1", files: [join(f.dir, "missing.png")] }, context, () => {})).rejects.toThrow("File not found")
+  await expect(f.bridge.tool("slack_post_message", { target: "C1", files: [emptyPath] }, context, () => {})).rejects.toThrow("empty file")
+  await expect(f.bridge.tool("slack_post_message", { target: "C1", files: [chartPath] }, context, () => {}, () => { throw new Error("Read denied") })).rejects.toThrow("Read denied")
+
+  // Posting a file to a channel starts a trackable bot thread and supports file-only posts.
+  const res = await f.bridge.tool("slack_post_message", { target: "C1", text: "Latest chart", files: [chartPath] }, context, () => {}, p => fileReads.push(p))
+  expect(res.content).toContain("Posted 1 file(s) to C1")
+  expect(fileReads).toEqual([chartPath])
+  expect(uploadedPayloads).toEqual([{ url: "https://files.slack.com/upload/v1/chart.png", bytes: Buffer.from([137, 80, 78, 71]) }])
+  const complete = f.calls.find(c => c.method === "files.completeUploadExternal")
+  expect(complete.body).toEqual({
+    files: [{ id: "F_chart.png", title: "chart.png" }],
+    channel_id: "C1",
+    initial_comment: "Latest chart",
+  })
+
+  // Replies to that bot-started file post continue without @mention.
+  await f.send({ type: "message", thread_ts: filePostTs, ts: "1760000091.000002", text: "looks good", user: "U1" })
+  expect(f.prompts).toHaveLength(1)
+  expect(f.prompts[0].text).toContain("looks good")
+  expect(f.prompts[0].text).toContain("> Latest chart")
+
+  // Posting files without text inside an existing thread sets thread_ts and omits initial_comment.
+  await f.bridge.tool("slack_post_message", { target: "C1", timestamp: ts, files: [chartPath] }, context, () => {})
+  const replyComplete = f.calls.filter(c => c.method === "files.completeUploadExternal").at(-1)
+  expect(replyComplete.body).toEqual({
+    files: [{ id: "F_chart.png", title: "chart.png" }],
+    channel_id: "C1",
+    thread_ts: ts,
+  })
+})
+
+test("allowAttachmentOnly defaults to true, merges onto legacy stored settings, and validates boolean values", () => {
+  expect(initial.allowAttachmentOnly).toBe(true)
+  const env = { SLACK_APP_TOKEN: "xapp-test", SLACK_BOT_TOKEN: "xoxb-test" }
+  expect(() => validate({ ...initial, allowAttachmentOnly: "yes" }, initial, env)).toThrow("boolean")
+  const disabled = validate({ ...initial, users: "U1", allowAttachmentOnly: false }, initial, env)
+  expect(disabled.allowAttachmentOnly).toBe(false)
+  const kept = validate({ users: "U1", channels: "", agent: "", enabled: false, revision: disabled.revision }, disabled, env)
+  expect(kept.allowAttachmentOnly).toBe(false)
 })

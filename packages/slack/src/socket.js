@@ -1,10 +1,22 @@
 import { setTimeout as delay } from "node:timers/promises"
 
+const getMethods = new Set(["conversations.info", "conversations.members", "conversations.replies", "users.conversations", "chat.getPermalink"])
+const formMethods = new Set(["files.getUploadURLExternal"])
+
 export async function slackApi(method, token, body, signal) {
-  const get = ["conversations.info", "conversations.members", "conversations.replies", "users.conversations", "chat.getPermalink"].includes(method)
-  const response = await fetch(`https://slack.com/api/${method}${get ? `?${new URLSearchParams(body)}` : ""}`, {
-    method: get ? "GET" : "POST", redirect: "error", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: get ? undefined : JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]),
+  const get = getMethods.has(method)
+  const form = formMethods.has(method)
+  const params = () => new URLSearchParams(Object.entries(body ?? {})
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => [key, String(value)]))
+  const response = await fetch(`https://slack.com/api/${method}${get ? `?${params()}` : ""}`, {
+    method: get ? "GET" : "POST", redirect: "error",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": form ? "application/x-www-form-urlencoded" : "application/json",
+    },
+    body: get ? undefined : form ? params().toString() : JSON.stringify(body),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]),
   })
   if (response.status === 429) {
     const seconds = Number(response.headers.get("retry-after"))
