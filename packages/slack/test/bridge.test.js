@@ -455,3 +455,60 @@ test("replies with parent_user_id matching the bot start a session even for untr
   expect(f.prompts).toHaveLength(2)
   expect(f.prompts[1].text).toBe("status?")
 })
+
+test("direct messages start sessions without @mention for allowed users and ignore strangers, group DMs, and restricted channels", async () => {
+  const f = fixture()
+  f.config.channels = ""
+  const dm1 = "1760000050.000001"
+  const dm2 = "1760000052.000003"
+  // Top-level DM without @mention starts a session.
+  await f.send({ type: "message", channel: "D1", channel_type: "im", ts: dm1, text: "check deployment status", user: "U1" })
+  expect(f.prompts).toHaveLength(1)
+  expect(f.prompts[0].text).toBe("check deployment status")
+  // Follow-up in the same DM thread continues the same session.
+  await f.send({ type: "message", channel: "D1", channel_type: "im", thread_ts: dm1, ts: "1760000051.000002", text: "and logs", user: "U1" })
+  expect(f.prompts).toHaveLength(2)
+  expect(f.prompts[1].sessionID).toBe(f.prompts[0].sessionID)
+  // A new top-level DM message starts a separate session.
+  await f.send({ type: "message", channel: "D1", channel_type: "im", ts: dm2, text: "new task", user: "U1" })
+  expect(f.prompts).toHaveLength(3)
+  expect(f.prompts[2].sessionID).not.toBe(f.prompts[0].sessionID)
+  // Strangers, group DMs (mpim), external shared DMs, and DMs outside an explicit channel allowlist are ignored.
+  await f.send({ type: "message", channel: "D3", channel_type: "im", ts: "1760000053.000004", text: "hi", user: "U3" })
+  await f.send({ type: "message", channel: "G9", channel_type: "mpim", ts: "1760000054.000005", text: "<@UB> hi", user: "U1" })
+  await f.bridge.incoming({ team_id: "T1", is_ext_shared_channel: true,
+    event: { type: "message", channel: "D1", channel_type: "im", ts: "1760000055.000006", text: "hi", user: "U1" } })
+  f.config.channels = "C1"
+  await f.send({ type: "message", channel: "D1", channel_type: "im", ts: "1760000056.000007", text: "blocked", user: "U1" })
+  expect(f.prompts).toHaveLength(3)
+  // Explicitly listing a DM ID in channels validates and allows that DM.
+  const env = { SLACK_APP_TOKEN: "xapp-test", SLACK_BOT_TOKEN: "xoxb-test" }
+  expect(validate({ ...initial, enabled: true, users: "U1", channels: "C1, D1" }, initial, env).channels).toBe("C1, D1")
+  f.config.channels = "C1, D1"
+  await f.send({ type: "message", channel: "D1", channel_type: "im", ts: "1760000057.000008", text: "allowed", user: "U1" })
+  expect(f.prompts).toHaveLength(4)
+})
+
+test("Slack tools support allowed 1:1 DMs and reject DMs with disallowed, deleted, or external users", async () => {
+  const dmInfos = {
+    D1: { id: "D1", is_im: true, user: "U1", is_archived: false, is_user_deleted: false },
+    D3: { id: "D3", is_im: true, user: "U3", is_archived: false, is_user_deleted: false },
+    D4: { id: "D4", is_im: true, user: "U1", is_archived: false, is_ext_shared: true },
+    D5: { id: "D5", is_im: true, user: "U1", is_archived: false, is_user_deleted: true },
+  }
+  const f = fixture({ onCall(method, body) {
+    if (method === "conversations.info" && dmInfos[body.channel]) return { channel: dmInfos[body.channel] }
+    if (method === "conversations.replies") return { messages: [{ ts: "1760000060.000001", user: "U1", text: "ping" }] }
+  } })
+  f.config.channels = ""
+  f.sessions.set("local", {})
+  const context = { sessionID: "local", signal: new AbortController().signal }
+  const dmLink = "https://example.slack.com/archives/D1/p1760000060000001"
+  const read = await f.bridge.tool("slack_read_thread", { target: dmLink }, context, () => {})
+  expect(JSON.parse(read.content).channel).toBe("D1")
+  await f.bridge.tool("slack_post_message", { target: "D1", text: "hello in DM" }, context, () => {})
+  expect(f.calls.at(-1)).toMatchObject({ method: "chat.postMessage", body: { channel: "D1", text: "hello in DM" } })
+  for (const denied of ["D3", "D4", "D5"]) {
+    await expect(f.bridge.tool("slack_post_message", { target: denied, text: "nope" }, context, () => {})).rejects.toThrow("allowed DM")
+  }
+})

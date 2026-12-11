@@ -161,7 +161,7 @@ function runtime() {
       { type: "boolean", key: "enabled", title: "Enable Slack Socket Mode", default: config.enabled,
         description: "Credentials come from Desktop settings or SLACK_APP_TOKEN and SLACK_BOT_TOKEN on the service." },
       { type: "string", key: "users", title: "Allowed Slack member IDs", description: "Comma-separated. Empty denies everyone.", default: config.users },
-      { type: "string", key: "channels", title: "Allowed channel IDs", description: "Empty allows channels the bot has joined.", default: config.channels },
+      { type: "string", key: "channels", title: "Allowed channel IDs", description: "Empty allows joined channels and DMs with allowed members.", default: config.channels },
       { type: "string", key: "agent", title: "Agent ID for new threads", description: "Empty uses your OpenCode default.", default: config.agent },
     ] })
     store.addForm(form.id, sessionID, revision)

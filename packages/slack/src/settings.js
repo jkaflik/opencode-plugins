@@ -9,7 +9,7 @@ export function validate(input, stored, env = {}) {
   const users = ids(input.users)
   const channels = ids(input.channels)
   if (users.some(id => !/^[UW][A-Z0-9]+$/.test(id))) throw new Error("Users: enter Slack member IDs starting with U or W.")
-  if (channels.some(id => !/^[CG][A-Z0-9]+$/.test(id))) throw new Error("Channels: enter channel IDs starting with C or G.")
+  if (channels.some(id => !/^[CGD][A-Z0-9]+$/.test(id))) throw new Error("Channels: enter Slack channel or DM IDs starting with C, G, or D.")
   if (input.enabled && !users.length) throw new Error("Add at least one allowed Slack member.")
   const next = {
     enabled: input.enabled, users: users.join(", "), channels: channels.join(", "),
@@ -24,9 +24,13 @@ export function validate(input, stored, env = {}) {
   return next
 }
 
+export function isDirectMessage(channel) {
+  return typeof channel === "string" && /^D[A-Z0-9]+$/.test(channel)
+}
+
 export function allowsChannel(config, channel) {
   const channels = ids(config.channels)
-  return config.enabled && /^[CG][A-Z0-9]+$/.test(channel) &&
+  return config.enabled && /^[CGD][A-Z0-9]+$/.test(channel) &&
     (!channels.length || channels.includes(channel))
 }
 
