@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { allows } from "./settings.js"
+import { allows, isDirectMessage } from "./settings.js"
 import { createInteractions } from "./interactions.js"
 import { publishReply, richInstructions } from "./messages.js"
 import { createShortcut } from "./shortcut.js"
@@ -62,18 +62,19 @@ export function createBridge({ store, config, identity, client, call, signal, tr
     const e = payload.event
     if (payload.team_id !== team || payload.is_ext_shared_channel || !e ||
         !["message", "app_mention"].includes(e.type) || e.bot_id || e.subtype || e.user === bot ||
-        !allows(config, e.user, e.channel) || !isTs(e.ts) || typeof e.text !== "string") return
+        e.channel_type === "mpim" || !allows(config, e.user, e.channel) || !isTs(e.ts) || typeof e.text !== "string") return
     if (payload.authorizations?.length && !payload.authorizations.some(a => a.user_id === bot)) return
     const ts = e.thread_ts ?? e.ts
     if (!isTs(ts)) return
     const mention = `<@${bot}>`
     const mentioned = e.type === "app_mention" || e.text.includes(mention)
+    const isDm = e.channel_type === "im" || isDirectMessage(e.channel)
     const text = e.text.replaceAll(mention, "").replace(/<(https?:\/\/[^>|]+)\|([^>]+)>/g, "[$2]($1)")
       .replace(/<(https?:\/\/[^>]+)>/g, "$1").replace(/&(amp|lt|gt);/g, (_, entity) => ({ amp: "&", lt: "<", gt: ">" })[entity]).trim()
-    if (!text || (!e.thread_ts && !mentioned)) return
+    if (!text || (!e.thread_ts && !mentioned && !isDm)) return
     const isReply = Boolean(e.thread_ts && e.thread_ts !== e.ts)
     const replyToBot = isReply && e.parent_user_id === bot
-    return admit({ channel: e.channel, user: e.user, ts: e.ts, root: ts, text, start: mentioned || replyToBot, replyToBot, isReply })
+    return admit({ channel: e.channel, user: e.user, ts: e.ts, root: ts, text, start: mentioned || isDm || replyToBot, replyToBot, isReply })
   }
 
   async function admit({ channel, user, root, ts, text, start, replyToBot = false, isReply = false }) {

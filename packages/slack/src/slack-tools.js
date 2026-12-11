@@ -1,4 +1,4 @@
-import { allowsChannel } from "./settings.js"
+import { allows, allowsChannel } from "./settings.js"
 import { joinedChannel } from "./shortcut.js"
 
 const target = { type: "string", minLength: 1, description: "Slack message permalink, channel ID, or #channel-name. Omit in a Slack session to use its thread." }
@@ -28,7 +28,7 @@ async function resolveTarget(call, target, row) {
     if (!row) throw new Error("Provide a Slack message link or channel in a local session.")
     return { channel: row.channel, root: row.ts, message: row.ts }
   }
-  if (/^[CG][A-Z0-9]+$/.test(target)) return { channel: target }
+  if (/^[CGD][A-Z0-9]+$/.test(target)) return { channel: target }
   const mention = /^<#([CG][A-Z0-9]+)(?:\|[^>]*)?>$/.exec(target)
   if (mention) return { channel: mention[1] }
   if (target.startsWith("#")) {
@@ -42,7 +42,7 @@ async function resolveTarget(call, target, row) {
     throw new Error("Slack channel unavailable. Check the name or use its ID.")
   }
   const url = URL.canParse(target) && new URL(target)
-  const path = url && /^\/archives\/([CG][A-Z0-9]+)\/p(\d{10,})(\d{6})\/?$/.exec(url.pathname)
+  const path = url && /^\/archives\/([CGD][A-Z0-9]+)\/p(\d{10,})(\d{6})\/?$/.exec(url.pathname)
   if (!path || url.protocol !== "https:" || !url.hostname.endsWith(".slack.com")) {
     throw new Error("Use a Slack message permalink, channel ID or #channel-name.")
   }
@@ -63,7 +63,9 @@ export async function runSlackTool({ name, args, row, config, identity, call, au
   if (ts && !new RegExp(timestamp.pattern).test(ts)) throw new Error("Invalid Slack timestamp.")
   if (!ts && name !== "slack_post_message") throw new Error("Provide a message permalink or timestamp.")
   await authorize(`${identity.team}/${channel}`)
-  if (!await joinedChannel(call, channel, identity.bot)) throw new Error("Slack tools require an internal, active channel the bot has joined.")
+  if (!await joinedChannel(call, channel, identity.bot, user => allows(config, user, channel))) {
+    throw new Error("Slack tools require an internal, active channel the bot has joined, or an allowed DM.")
+  }
 
   switch (name) {
     case "slack_read_thread": {

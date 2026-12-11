@@ -30,7 +30,7 @@ export default Plugin.define({
         ["appToken", "App-level token", "Socket Mode token (xapp-) with connections:write."],
         ["botToken", "Bot token", "Installed Slack app’s bot token (xoxb-)."],
         ["users", "Allowed members", "Slack member IDs, separated by commas. An empty list denies everyone."],
-        ["channels", "Allowed channels", "Optional channel IDs. Leave empty to allow channels the bot has joined."],
+        ["channels", "Allowed channels", "Optional channel or DM IDs. Leave empty to allow joined channels and DMs with allowed members."],
         ["agent", "OpenCode agent", "Agent ID for new threads. Leave empty to use your default."],
       ]
       return <ui.SettingsLayout title="Slack" description="Connect your own Slack app. Each thread keeps its own OpenCode session.">

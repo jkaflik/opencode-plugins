@@ -15,10 +15,14 @@ const options = Array.from(templates, ([value, [label]]) => ({ value, text: plai
 const timestamp = value => typeof value === "string" && /^\d{10,}\.\d{6}$/.test(value)
 
 // Unlike channel events, a shortcut may be invoked in a channel the bot has never joined.
-export async function joinedChannel(call, channel, bot) {
+export async function joinedChannel(call, channel, bot, allowsUser) {
   const { channel: info } = await call("conversations.info", { channel })
-  if (info?.id !== channel || !(info.is_channel || info.is_group) || info.is_mpim || info.is_im ||
-      info.is_ext_shared !== false || info.is_pending_ext_shared || info.is_archived) return false
+  if (info?.id !== channel || info.is_mpim || info.is_pending_ext_shared || info.is_archived) return false
+  if (info.is_im) {
+    if (info.is_ext_shared || info.is_user_deleted || info.is_member === false) return false
+    return typeof info.user === "string" && info.user !== bot && (!allowsUser || allowsUser(info.user))
+  }
+  if (!(info.is_channel || info.is_group) || info.is_ext_shared !== false) return false
   if (typeof info.is_member === "boolean") return info.is_member
   let cursor
   do {
@@ -92,8 +96,8 @@ export function createShortcut({ store, call, identity, permits, thread, admit, 
     ack(update("Sending your request. You can close this window; the answer goes to the thread."))
     let status, permalink
     try {
-      if (!await joinedChannel(call, channel, identity.bot)) {
-        status = "No request was sent. Invite OpenCode to an internal public or private channel and try again."
+      if (!await joinedChannel(call, channel, identity.bot, user => permits(user, channel))) {
+        status = "No request was sent. Invite OpenCode to an internal public or private channel (or use a DM) and try again."
       } else {
         signal.throwIfAborted()
         const instruction = [template[1], details].filter(Boolean).join("\n\n")
