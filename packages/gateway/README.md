@@ -63,7 +63,7 @@ The gateway speaks plain HTTP. Keep its port on a private network and let in onl
 }
 ```
 
-- **`accounts`**: `connection` uses the ChatGPT sign-in saved in OpenCode. `key` calls an OpenAI-compatible API with the key from the file `<keysDirectory>/<account>-<client>`, here `console-anna`.
+- **`accounts`**: `connection` uses the ChatGPT sign-in saved in OpenCode. `key` calls an OpenAI-compatible API with the key from the file `<keysDirectory>/<account>-<client>`, here `console-anna`. With `"shared": true` everyone uses one key, from `<account>.shared`, and so one spending limit.
 - **`clients`**: who may connect, and through which accounts. The file holds only a hash of each key, so it isn't secret.
 - **`models`**: the names clients see. `targets` are tried in order, skipping accounts the client may not use.
 
@@ -115,9 +115,25 @@ Put this in the client's global config, because OpenCode also draws images outsi
 3. For each `key` account the client may use, create a key with its own spending limit and save it as `<account>-<client>` in the keys directory. In Console, that is a [service account](https://opencode.ai/docs/console/api) with its own [budget](https://opencode.ai/docs/console/budgets).
 4. Add the client to `clients` with `sha256:` and the hash.
 
+## Clients without a line each
+
+When something else creates clients, let it sign their keys instead of listing every client here:
+
+```json
+"signedClients": { "accounts": ["console"], "except": ["ola"] }
+```
+
+A signed key is the client's name, a dot and the name's HMAC-SHA256 in hex, made with the secret from the file `clients.secret` in the keys directory:
+
+```sh
+printf '%s.%s\n' anna "$(printf %s anna | openssl dgst -sha256 -hmac "$secret" -r | cut -d' ' -f1)"
+```
+
+These clients only get accounts with `"shared": true` or a `connection`. `except` locks out the names in it. A client listed in `clients` can't use a signed key. Changing the secret locks out everyone who isn't listed.
+
 ## Revoking a client
 
-Remove its line from `clients`. Its next request is refused; an answer already streaming finishes. Then revoke its upstream keys and delete their files.
+Remove its line from `clients`, or add a signed one to `except`. Its next request is refused; an answer already streaming finishes. Then revoke its upstream keys and delete their files.
 
 ## Moving to another instance
 

@@ -1,16 +1,25 @@
-import { createHash, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, timingSafeEqual } from "node:crypto"
 import { readFile, stat } from "node:fs/promises"
 import { join } from "node:path"
 
-/** Where models come from: a sign-in OpenCode keeps, or an OpenAI-compatible API with a separate key per client. */
+/** Where models come from: a sign-in OpenCode keeps, or an OpenAI-compatible API with a key per client or one for all. */
 export type Account =
   | { readonly type: "connection"; readonly integration: "openai" }
-  | { readonly type: "key"; readonly baseURL: string }
+  | { readonly type: "key"; readonly baseURL: string; readonly shared: boolean }
 
 export interface Client {
   readonly name: string
-  readonly keyHash: Buffer
   readonly accounts: ReadonlySet<string>
+}
+
+export interface ListedClient extends Client {
+  readonly keyHash: Buffer
+}
+
+/** Clients that aren't listed: whoever has a key signed with the secret, except the names here. */
+export interface SignedClients {
+  readonly accounts: ReadonlySet<string>
+  readonly except: ReadonlySet<string>
 }
 
 export interface Target {
@@ -27,7 +36,8 @@ export interface Model {
 
 export interface Config {
   readonly accounts: ReadonlyMap<string, Account>
-  readonly clients: readonly Client[]
+  readonly clients: readonly ListedClient[]
+  readonly signedClients?: SignedClients
   readonly models: ReadonlyMap<string, Model>
 }
 
@@ -59,7 +69,8 @@ function parseAccount(value: unknown, path: string): Account {
   if (account.type !== "key") throw new Error(`${path}.type must be "connection" or "key"`)
   const url = typeof account.baseURL === "string" ? URL.parse(account.baseURL) : null
   if (url?.protocol !== "https:" && url?.protocol !== "http:") throw new Error(`${path}.baseURL must be an HTTP(S) URL`)
-  return { type: "key", baseURL: url.href.replace(/\/+$/, "") }
+  if (account.shared !== undefined && typeof account.shared !== "boolean") throw new Error(`${path}.shared must be true or false`)
+  return { type: "key", baseURL: url.href.replace(/\/+$/, ""), shared: account.shared ?? false }
 }
 
 /** Reads a whole config or throws with the path of the first problem, so a typo never half-applies. */
@@ -72,7 +83,14 @@ export function parseConfig(text: string): Config {
     accounts.set(name, parseAccount(value, `accounts.${name}`))
   }
 
-  const clients: Client[] = []
+  const accountSet = (value: unknown, path: string) => {
+    const allowed = strings(value, path)
+    const unknown = allowed.find(account => !accounts.has(account))
+    if (unknown) throw new Error(`${path} names an unknown account: ${unknown}`)
+    return new Set(allowed)
+  }
+
+  const clients: ListedClient[] = []
   const hashes = new Set<string>()
   for (const [name, value] of entries(root.clients, "clients")) {
     if (!NAME.test(name)) throw new Error(`clients.${name} may only use letters, digits, "-" and "_"`)
@@ -81,16 +99,26 @@ export function parseConfig(text: string): Config {
     if (!hash) throw new Error(`clients.${name}.keyHash must be "sha256:" and 64 lowercase hex digits`)
     if (hashes.has(hash)) throw new Error(`clients.${name}.keyHash belongs to another client`)
     hashes.add(hash)
-    const allowed = strings(client.accounts, `clients.${name}.accounts`)
-    const unknown = allowed.find(account => !accounts.has(account))
-    if (unknown) throw new Error(`clients.${name}.accounts names an unknown account: ${unknown}`)
-    clients.push({ name, keyHash: Buffer.from(hash, "hex"), accounts: new Set(allowed) })
+    clients.push({ name, keyHash: Buffer.from(hash, "hex"), accounts: accountSet(client.accounts, `clients.${name}.accounts`) })
+  }
+
+  let signedClients: SignedClients | undefined
+  if (root.signedClients !== undefined) {
+    const { accounts: allowed, except = [] } = record(root.signedClients, "signedClients")
+    if (!Array.isArray(except) || !except.every(name => typeof name === "string"))
+      throw new Error("signedClients.except must be a list of names")
+    signedClients = { accounts: accountSet(allowed, "signedClients.accounts"), except: new Set(except) }
+    // Nobody checks the names of these clients for clashes, so they get no key files of their own.
+    for (const account of signedClients.accounts) {
+      const found = accounts.get(account)!
+      if (found.type === "key" && !found.shared) throw new Error(`signedClients.accounts needs "shared": true in ${account}`)
+    }
   }
 
   // "a-b" + "c" and "a" + "b-c" would read the same file, so one client could spend another's key.
   const owners = new Map<string, string>()
-  for (const [account, { type }] of accounts) {
-    if (type !== "key") continue
+  for (const [account, details] of accounts) {
+    if (details.type !== "key" || details.shared) continue
     for (const { name } of clients) {
       const file = keyFile(account, name)
       const owner = owners.get(file)
@@ -117,17 +145,30 @@ export function parseConfig(text: string): Config {
     models.set(id, { id, name: model.name ?? id, type: model.type ?? "chat", targets })
   }
 
-  return { accounts, clients, models }
+  return { accounts, clients, signedClients, models }
 }
 
 /** The client a bearer key belongs to. Compares against every client, so timing tells nothing about which one. */
-export function findClient(config: Config, authorization: string | null) {
+export async function findClient(config: Config, keysDirectory: string, authorization: string | null): Promise<Client | undefined> {
   const key = /^Bearer +(\S+)$/i.exec(authorization ?? "")?.[1]
   if (!key) return undefined
   const hash = createHash("sha256").update(key).digest()
   let found: Client | undefined
   for (const client of config.clients) if (timingSafeEqual(client.keyHash, hash)) found = client
-  return found
+  return found ?? (await findSigned(config, keysDirectory, key))
+}
+
+/** Checks a key that says whose it is: a name, a dot and the name's HMAC-SHA256 made with the secret. */
+async function findSigned(config: Config, keysDirectory: string, key: string): Promise<Client | undefined> {
+  if (!config.signedClients) return undefined
+  const { accounts, except } = config.signedClients
+  const [, name, signature] = /^([^.]+)\.([0-9a-f]{64})$/.exec(key) ?? []
+  // A listed client has its own key and its own accounts.
+  if (!name || !NAME.test(name) || except.has(name) || config.clients.some(client => client.name === name)) return undefined
+  const secret = await readSecret(keysDirectory, "clients.secret")
+  if (!secret) return undefined
+  const expected = createHmac("sha256", secret).update(name).digest()
+  return timingSafeEqual(expected, Buffer.from(signature, "hex")) ? { name, accounts } : undefined
 }
 
 /** The config file, read again whenever it changes. An invalid one keeps the last good config and is logged once. */
@@ -167,9 +208,16 @@ function keyFile(account: string, client: string) {
   return `${account}-${client}`
 }
 
-/** The client's own key for an account, read on every request, so a changed or removed file counts at once. */
-export async function readKey(directory: string, account: string, client: string) {
-  const file = keyFile(account, client)
+/**
+ * The key for an account: the client's own, or everyone's when the account is shared. A name never has a dot, so
+ * `<account>.shared` and `clients.secret` can't be somebody's own key.
+ */
+export function readKey(directory: string, account: string, client: string, shared: boolean) {
+  return readSecret(directory, shared ? `${account}.shared` : keyFile(account, client))
+}
+
+/** One file with a key, read on every request, so a changed or removed one counts at once. */
+async function readSecret(directory: string, file: string) {
   const key = await readFile(join(directory, file), "utf8").then(
     text => text.trim(),
     (error: NodeJS.ErrnoException) => {

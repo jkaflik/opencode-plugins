@@ -156,7 +156,7 @@ export function createHandler(gateway: Gateway) {
     const log = new LogLine()
     try {
       if (!config) throw refusals.noConfig()
-      const client = findClient(config, request.headers.get("authorization"))
+      const client = await findClient(config, gateway.keysDirectory, request.headers.get("authorization"))
       if (!client) throw refusals.unknownKey()
       log.set({ client: client.name })
       if (pathname === "/v1/models" && request.method === "GET") {

@@ -9,6 +9,7 @@ harness()
 const ask = { model: "szybki", input: "hi" }
 
 describe("a config that isn't right is refused as a whole", () => {
+  const shared = { console: { type: "key", baseURL: "https://a.test", shared: true } }
   const broken: Record<string, [(value: ReturnType<typeof config>) => unknown, RegExp]> = {
     "a list": [() => [], /config must be an object/],
     "no accounts": [({ accounts, ...rest }) => rest, /accounts must be an object/],
@@ -79,6 +80,22 @@ describe("a config that isn't right is refused as a whole", () => {
         models: {},
       }),
       /share the key file a-b-c/,
+    ],
+    "a sharing mark that isn't true or false": [
+      value => ({ ...value, accounts: { ...value.accounts, console: { ...shared.console, shared: "yes" } } }),
+      /accounts\.console\.shared/,
+    ],
+    "signed clients with an account that has a key for each client": [
+      value => ({ ...value, signedClients: { accounts: ["console"] } }),
+      /needs "shared": true in console/,
+    ],
+    "signed clients with an unknown account": [
+      value => ({ ...value, signedClients: { accounts: ["consol"] } }),
+      /signedClients\.accounts names an unknown account/,
+    ],
+    "signed clients with a wrong list of exceptions": [
+      value => ({ ...value, accounts: { ...value.accounts, ...shared }, signedClients: { accounts: ["console"], except: "x" } }),
+      /signedClients\.except/,
     ],
   }
   for (const [name, [change, message]] of Object.entries(broken))
@@ -172,11 +189,11 @@ test("a key file that isn't one plain key counts as missing, and its text stays 
   const { keysDirectory, writeKey } = await start()
   for (const text of ["", "\n", `${SECRETS.familyConsole}\nsecond line`, "key with spaces", "zażółć", "a\0b"]) {
     await writeKey("console", "family", text)
-    expect(await readKey(keysDirectory, "console", "family")).toBeUndefined()
+    expect(await readKey(keysDirectory, "console", "family", false)).toBeUndefined()
   }
   await chmod(join(keysDirectory, "console-family"), 0o000)
-  expect(await readKey(keysDirectory, "console", "family")).toBeUndefined()
+  expect(await readKey(keysDirectory, "console", "family", false)).toBeUndefined()
   expect(logs.at(-1)).toBe("[gateway] can't read the key file console-family: EACCES")
   expect(logs.join("\n")).not.toContain("spaces")
-  expect(await readKey(keysDirectory, "console", "nobody")).toBeUndefined()
+  expect(await readKey(keysDirectory, "console", "nobody", false)).toBeUndefined()
 })

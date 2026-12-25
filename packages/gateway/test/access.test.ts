@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { rm } from "node:fs/promises"
+import { createHmac } from "node:crypto"
+import { rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { CODEX, config, CONSOLE, failure, harness, keyHash, logs, refused, SECRETS, started, upstream } from "./harness"
 
@@ -43,6 +44,73 @@ describe("client keys", () => {
     await refused(await gateway.send("family", "/v1/responses", ask), 401, "invalid_api_key", /klucz/)
     expect((await gateway.send("admin", "/v1/responses", ask)).status).toBe(200)
     expect(upstream.calls).toHaveLength(2)
+  })
+})
+
+describe("clients nobody listed", () => {
+  const sign = (name: string, secret: string = SECRETS.signing) =>
+    `${name}.${createHmac("sha256", secret).update(name).digest("hex")}`
+  const signed = (more: object = {}) => {
+    const settings = config()
+    settings.accounts.console = { type: "key", baseURL: CONSOLE, shared: true }
+    return { ...settings, signedClients: { accounts: ["console"], except: ["gone"], ...more } }
+  }
+  const asked = async (gateway: Awaited<ReturnType<typeof started>>, key: string) =>
+    gateway.send(undefined, "/v1/responses", ask, { headers: { authorization: `Bearer ${key}` } })
+
+  async function withSecret(settings: object = signed()) {
+    const gateway = await started()
+    await gateway.writeConfig(settings)
+    await writeFile(join(gateway.keysDirectory, "clients.secret"), `${SECRETS.signing}\n`)
+    await writeFile(join(gateway.keysDirectory, "console.shared"), SECRETS.sharedConsole)
+    return gateway
+  }
+
+  test("a signed key gets in, with the key everyone shares and only to the accounts for such clients", async () => {
+    const gateway = await withSecret()
+    const response = await asked(gateway, sign("ola"))
+    expect(response.status).toBe(200)
+    await response.text()
+    expect(upstream.calls[0].url).toBe(`${CONSOLE}/responses`)
+    expect(upstream.calls[0].headers.get("authorization")).toBe(`Bearer ${SECRETS.sharedConsole}`)
+    expect(logs.some(line => line.includes("client=ola"))).toBe(true)
+
+    const authorization = `Bearer ${sign("ola")}`
+    const listed = await gateway.send(undefined, "/v1/models", undefined, { headers: { authorization } })
+    const { data } = (await listed.json()) as { data: { id: string }[] }
+    expect(data.map(model => model.id)).toEqual(["szybki", "obrazki"])
+  })
+
+  test("nothing else gets in: another secret, another name, a listed or a removed one", async () => {
+    const gateway = await withSecret()
+    const [, signature] = sign("ola").split(".")
+    const keys = [
+      sign("ola", "guess"),
+      `anna.${signature}`,
+      `ola.${signature.toUpperCase()}`,
+      `ola.${signature}0`,
+      `.${signature}`,
+      signature,
+      sign("a/b"),
+      sign("admin"),
+      sign("gone"),
+    ]
+    for (const key of keys) await refused(await asked(gateway, key), 401, "invalid_api_key", /klucz/)
+    expect(upstream.calls).toHaveLength(0)
+  })
+
+  test("no secret or no such section means nobody", async () => {
+    const gateway = await withSecret()
+    await rm(join(gateway.keysDirectory, "clients.secret"))
+    await refused(await asked(gateway, sign("ola")), 401, "invalid_api_key", /klucz/)
+    await refused(await asked(gateway, sign("ola", "")), 401, "invalid_api_key", /klucz/)
+    await writeFile(join(gateway.keysDirectory, "clients.secret"), "")
+    await refused(await asked(gateway, sign("ola", "")), 401, "invalid_api_key", /klucz/)
+
+    await writeFile(join(gateway.keysDirectory, "clients.secret"), SECRETS.signing)
+    await gateway.writeConfig(config())
+    await refused(await asked(gateway, sign("ola")), 401, "invalid_api_key", /klucz/)
+    expect(upstream.calls).toHaveLength(0)
   })
 })
 

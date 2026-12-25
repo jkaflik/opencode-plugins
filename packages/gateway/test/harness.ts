@@ -14,6 +14,8 @@ export const SECRETS = {
   familyConsole: "console-key-of-the-family",
   adminConsole: "console-key-of-the-admin",
   chatgpt: "access-token-of-the-admin",
+  signing: "secret-that-signs-keys",
+  sharedConsole: "console-key-for-everyone",
   text: "a-private-sentence",
 }
 

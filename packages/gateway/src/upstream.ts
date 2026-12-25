@@ -102,7 +102,7 @@ export async function upstreamRequest(input: {
   }
 
   if (account.type === "key") {
-    const key = await readKey(input.keysDirectory, target.account, input.client)
+    const key = await readKey(input.keysDirectory, target.account, input.client, account.shared)
     if (!key) throw refusals.noKey()
     headers.set("authorization", `Bearer ${key}`)
     if (session.affinity) headers.set("x-opencode-session", session.affinity)
