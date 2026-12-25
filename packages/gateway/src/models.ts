@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import type { Account, Client, Config } from "./config"
 import type { Keys } from "./keys"
+import { providersName } from "./own"
 import { isEffort, nameOf, versionOf, type Effort, type Model, type Settings, type Source } from "./settings"
 
 /** What the gateway needs from a catalog entry. */
@@ -83,10 +84,11 @@ export function listOffers(config: Config, settings: Settings, catalog: Catalog)
   const add = (source: Source, type: "chat" | "image", info: Info | undefined) => {
     const name = nameOf(source)
     if (offers.has(name)) return
+    const isDirect = config.accounts.get(source.account)?.type === "direct"
     offers.set(name, {
       source: name,
       ...source,
-      name: info?.name ?? source.model,
+      name: (isDirect ? providersName(source.model) : undefined) ?? info?.name ?? source.model,
       type,
       images: info?.capabilities.input.includes("image") ?? false,
       context: info?.limit.context || undefined,

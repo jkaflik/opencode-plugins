@@ -4,6 +4,7 @@ import type { Client, Config } from "./config"
 import type { Gateway } from "./handler"
 import { isPlainKey } from "./keys"
 import { isReady, listOffers } from "./models"
+import { refreshOwn } from "./own"
 import { refusals } from "./refusal"
 import { Admin } from "./rpc"
 import { Changed, settingsToJson, versionOf, type Settings } from "./settings"
@@ -12,12 +13,6 @@ import { Changed, settingsToJson, versionOf, type Settings } from "./settings"
 const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value))
 
 const shown = (settings: Settings) => ({ version: versionOf(settings), settings: settingsToJson(settings) })
-
-/** Tells the `home-models` plugin of this very process, so the admin sees a change at once. The others ask by themselves. */
-function refreshOwn() {
-  const own = (globalThis as { [key: symbol]: { refresh?: () => unknown } | undefined })[Symbol.for("home-models")]
-  void own?.refresh?.()
-}
 
 /** Everything the admin's page does. */
 export function registerAdmin(ctx: Plugin.Context, gateway: Gateway) {

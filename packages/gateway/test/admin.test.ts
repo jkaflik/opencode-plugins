@@ -199,6 +199,17 @@ describe("what an instance gets", () => {
     expect(own.models[0].can).toMatchObject({ context: 200_000, output: 32_000, reads: ["text", "image"] })
   })
 
+  test("a free model keeps its provider's name, although this OpenCode renamed it", async () => {
+    const gateway = await admin()
+    const name = async () =>
+      (await gateway.rpc.call("overview")).offers.find((offer: { source: string }) => offer.source === "free/whale-free").name
+    const own = Symbol.for("home-models")
+    expect(await name()).toBe("WHALE-FREE")
+    Object.assign(globalThis, { [own]: { names: new Map([["whale-free", "Whale Free"]]) } })
+    expect(await name()).toBe("Whale Free")
+    Reflect.deleteProperty(globalThis, own)
+  })
+
   test("a free model is never asked through the gateway", async () => {
     const gateway = await admin()
     for (const key of [gateway.signed, await gateway.owner()]) {
