@@ -55,9 +55,12 @@ const draws = (info: Info) => info.type === "image" && info.status !== "deprecat
 function modelsOf(account: Account, { own, everything }: Catalog) {
   const theirs = (list: readonly Info[]) => list.filter(info => info.providerID === account.provider)
   switch (account.type) {
-    // What a sign-in gives is only known from the models OpenCode itself offers with it.
+    // What a sign-in gives is only known from the models OpenCode itself offers with it. The free ones are `direct`,
+    // or learn from conversations.
     case "connection":
-      return [...theirs(own).filter(answers), ...theirs(everything).filter(draws)]
+      return account.integration === "openai"
+        ? [...theirs(own).filter(answers), ...theirs(everything).filter(draws)]
+        : theirs(own).filter(info => draws(info) || (answers(info) && !isFree(info)))
     case "direct":
       return theirs(everything).filter(info => answers(info) && isFree(info))
     case "key":

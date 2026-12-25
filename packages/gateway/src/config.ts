@@ -12,12 +12,14 @@ interface Provider {
 
 /**
  * Where models come from: a sign-in OpenCode keeps, or an OpenAI-compatible API with a key per client or one for all.
+ * One OpenCode sign-in opens both its paid models and Go, each at its own address.
  * `direct` models need no account. Their provider lets them be used only from OpenCode itself, so the gateway never
  * asks them: it only says which ones an instance should offer.
  */
 export type Account = Provider &
   (
     | { readonly type: "connection"; readonly integration: "openai" }
+    | { readonly type: "connection"; readonly integration: "opencode"; readonly baseURL: string }
     | { readonly type: "key"; readonly baseURL: string; readonly shared: boolean; readonly key: string }
     | { readonly type: "direct" }
   )
@@ -71,20 +73,27 @@ function parseAccount(id: string, value: unknown, path: string): Account {
     if (typeof found !== "string" || !found) throw new Error(`${path}.${field} must be text`)
     return found
   }
+  const address = () => {
+    const url = typeof account.baseURL === "string" ? URL.parse(account.baseURL) : null
+    if (url?.protocol !== "https:" && url?.protocol !== "http:") throw new Error(`${path}.baseURL must be an HTTP(S) URL`)
+    return { host: url.hostname, baseURL: url.href.replace(/\/+$/, "") }
+  }
   const name = text("name", id)
   if (account.type === "connection") {
-    if (account.integration !== "openai") throw new Error(`${path}.integration must be "openai"`)
-    return { type: "connection", integration: "openai", name, provider: text("provider", "openai") }
+    if (account.integration === "openai")
+      return { type: "connection", integration: "openai", name, provider: text("provider", "openai") }
+    if (account.integration !== "opencode") throw new Error(`${path}.integration must be "openai" or "opencode"`)
+    const { baseURL } = address()
+    return { type: "connection", integration: "opencode", baseURL, name, provider: text("provider", "opencode") }
   }
   if (account.type === "direct") return { type: "direct", name, provider: text("provider", "opencode") }
   if (account.type !== "key") throw new Error(`${path}.type must be "connection", "key" or "direct"`)
-  const url = typeof account.baseURL === "string" ? URL.parse(account.baseURL) : null
-  if (url?.protocol !== "https:" && url?.protocol !== "http:") throw new Error(`${path}.baseURL must be an HTTP(S) URL`)
+  const { host, baseURL } = address()
   if (account.shared !== undefined && typeof account.shared !== "boolean") throw new Error(`${path}.shared must be true or false`)
-  const provider = text("provider", url.hostname.endsWith("opencode.ai") ? "opencode" : "openai")
+  const provider = text("provider", host.endsWith("opencode.ai") ? "opencode" : "openai")
   const key = text("key", id)
   if (!NAME.test(key)) throw new Error(`${path}.key may only use letters, digits, "-" and "_"`)
-  return { type: "key", baseURL: url.href.replace(/\/+$/, ""), shared: account.shared ?? false, key, name, provider }
+  return { type: "key", baseURL, shared: account.shared ?? false, key, name, provider }
 }
 
 /** Reads a whole config or throws with the path of the first problem, so a typo never half-applies. */

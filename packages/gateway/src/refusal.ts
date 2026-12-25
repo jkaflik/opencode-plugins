@@ -75,8 +75,8 @@ export const refusals = {
   noConfig: () =>
     new Refusal(503, "server_error", "not_configured", "Bramka modeli nie jest jeszcze gotowa. Spróbuj za chwilę.", true),
   unreachable: () => away(502, "upstream_unreachable", "Modele chwilowo nie odpowiadają. Spróbuj za chwilę."),
-  notConnected: () => account("Konto ChatGPT nie jest połączone. Daj znać administratorowi."),
-  connectionExpired: () => account("Połączenie z kontem ChatGPT wygasło. Daj znać administratorowi."),
+  notConnected: (name = "ChatGPT") => account(`Konto ${name} nie jest połączone. Daj znać administratorowi.`),
+  connectionExpired: (name = "ChatGPT") => account(`Połączenie z kontem ${name} wygasło. Daj znać administratorowi.`),
   noKey: () => account("Nie masz jeszcze klucza do tego modelu. Daj znać administratorowi."),
   freeLimit: () => limit("Wykorzystano limit darmowych modeli. Spróbuj ponownie później."),
   keyRejected: () => account("Twój klucz do tego modelu przestał działać. Daj znać administratorowi."),
@@ -140,6 +140,12 @@ const CHATGPT_BUSY = new Set(["subscription_sharing_usage_unavailable", "subscri
 const KEY_LIMIT = new Set(["GoUsageLimitError", "FreeUsageLimitError", "FreeLimitGoActiveError"])
 const KEY_CREDIT = new Set(["CreditLimitExceeded", "CreditsError", "insufficient_quota", "billing_error"])
 
+/** Whose error codes to expect, and what to call the account. */
+export type Voice = "chatgpt" | "opencode" | "key"
+
+export const voiceOf = (account: Account): Voice =>
+  account.type !== "connection" ? "key" : account.integration === "openai" ? "chatgpt" : "opencode"
+
 /**
  * What to tell the person when an account itself refused: a used-up limit, a missing right or a dead sign-in. Any other
  * failure gives undefined.
@@ -147,7 +153,7 @@ const KEY_CREDIT = new Set(["CreditLimitExceeded", "CreditsError", "insufficient
  * A stream's error event has no status; its codes alone decide.
  */
 export function refusalFor(
-  type: Account["type"],
+  voice: Voice,
   failure: { readonly status?: number; readonly body: Json; readonly headers?: Headers },
   now = new Date(),
 ): Refusal | undefined {
@@ -157,7 +163,7 @@ export function refusalFor(
   const resetsAt = resetOf(body, failure.headers, now)
   const renews = renewal(resetsAt, now)
 
-  if (type === "connection") {
+  if (voice === "chatgpt") {
     if (has(CHATGPT_LIMIT)) return limit(`Wykorzystano limit konta ChatGPT.${renews}`, resetsAt)
     if (codes.includes("usage_not_included"))
       return limit("Abonament ChatGPT nie obejmuje tego modelu. Wybierz inny.", undefined, "refused")
@@ -182,7 +188,7 @@ export function refusalFor(
   if (has(KEY_LIMIT)) return limit(`Wykorzystano limit na modele.${renews}`, resetsAt)
   if (failure.status === 402 || has(KEY_CREDIT))
     return limit("Skończyły się środki na modele. Daj znać administratorowi.", undefined, "credit")
-  if (failure.status === 401) return refusals.keyRejected()
+  if (failure.status === 401) return voice === "opencode" ? refusals.connectionExpired("OpenCode") : refusals.keyRejected()
   if (failure.status === 403 || failure.status === 404) return refusals.unknownModel()
   return undefined
 }

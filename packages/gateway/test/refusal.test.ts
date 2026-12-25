@@ -8,7 +8,7 @@ const message = (...args: Parameters<typeof refusalFor>) => refusalFor(args[0], 
 
 describe("when the ChatGPT limit renews", () => {
   const limit = (error: object, headers?: Record<string, string>) =>
-    message("connection", {
+    message("chatgpt", {
       status: 429,
       body: { error: { type: "usage_limit_reached", ...error } },
       headers: new Headers(headers),
@@ -29,7 +29,7 @@ describe("when the ChatGPT limit renews", () => {
   test("also as a number an app can read", async () => {
     const at = seconds("2026-12-31T17:40:00Z")
     const body = { error: { type: "usage_limit_reached", resets_at: at } }
-    const answer = refusalFor("connection", { status: 429, body }, now)!.response()
+    const answer = refusalFor("chatgpt", { status: 429, body }, now)!.response()
     expect(await answer.json()).toMatchObject({ error: { code: "insufficient_quota", resets_at: at } })
   })
 
@@ -123,10 +123,10 @@ test("failures that OpenCode handles itself aren't touched", () => {
     { body: { type: "response.failed", response: { error: { code: "invalid_prompt" } } } },
   ]
   for (const error of errors)
-    for (const type of ["connection", "key"] as const) expect(refusalFor(type, error, now)).toBeUndefined()
+    for (const type of ["chatgpt", "key"] as const) expect(refusalFor(type, error, now)).toBeUndefined()
 })
 
 test("one account's codes mean nothing for the other", () => {
   expect(refusalFor("key", { status: 429, body: { error: { type: "usage_limit_reached" } } }, now)).toBeUndefined()
-  expect(refusalFor("connection", { status: 429, body: { error: { type: "BudgetLimitError" } } }, now)).toBeUndefined()
+  expect(refusalFor("chatgpt", { status: 429, body: { error: { type: "BudgetLimitError" } } }, now)).toBeUndefined()
 })

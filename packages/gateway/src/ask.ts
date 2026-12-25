@@ -4,7 +4,7 @@ import type { HealthBook } from "./health"
 import { parseObject } from "./json"
 import type { Keys } from "./keys"
 import type { Catalog } from "./models"
-import { errorCode, Refusal, refusalFor, refusals } from "./refusal"
+import { errorCode, Refusal, refusalFor, refusals, voiceOf } from "./refusal"
 import { openingOf } from "./relay"
 import { nameOf, type Effort, type Source } from "./settings"
 import { upstreamRequest, type Endpoint, type Payload } from "./upstream"
@@ -90,7 +90,7 @@ export async function askSource(gateway: Gateway, source: Source, request: Reque
     const answer = new Response(body, { status: response.status, headers: response.headers })
     const code = failure && errorCode(failure)
     const refusal =
-      failure && (refusalFor(account.type, { body: failure }) ?? (TROUBLE.test(code ?? "") ? refusals.unreachable() : undefined))
+      failure && (refusalFor(voiceOf(account), { body: failure }) ?? (TROUBLE.test(code ?? "") ? refusals.unreachable() : undefined))
     if (refusal) return failed(refusal, code ?? refusal.code, { code, answer })
     gateway.health.note(source, { ms })
     return { answer }
@@ -102,7 +102,7 @@ export async function askSource(gateway: Gateway, source: Source, request: Reque
   const { status, headers } = response
   const code = errorCode(body)
   const answer = new Response(text, { status, headers })
-  const refusal = refusalFor(account.type, { status, body, headers })
+  const refusal = refusalFor(voiceOf(account), { status, body, headers })
   if (refusal) return failed(refusal, String(status), { code })
   if (status >= 500 || status === 429) return failed(refusals.unreachable(), String(status), { code, answer })
   return { answer }

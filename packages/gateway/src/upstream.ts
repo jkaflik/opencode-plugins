@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
+import { randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { zstdCompress } from "node:zlib"
 import type { Account } from "./config"
@@ -30,18 +31,32 @@ function sessionOf(headers: Headers) {
   return { affinity, thread: valid("x-opencode-session-id") ?? affinity }
 }
 
-/** The admin's ChatGPT sign-in, renewed by OpenCode when it runs out. An API key saved there is never used. */
-async function signIn(ctx: Pick<Plugin.Context, "integration">, integration: string) {
+/** The admin's sign-in, renewed by OpenCode when it runs out. */
+async function connected(ctx: Pick<Plugin.Context, "integration">, integration: "openai" | "opencode") {
+  const name = integration === "openai" ? "ChatGPT" : "OpenCode"
   const connection = await ctx.integration.connection.active(integration)
-  if (!connection) throw refusals.notConnected()
+  if (!connection) throw refusals.notConnected(name)
   const credential = await ctx.integration.connection.resolve(connection).catch((error: unknown) => {
     console.error(`[gateway] the ${integration} sign-in can't be renewed: ${error instanceof Error ? error.message : error}`)
-    throw refusals.connectionExpired()
+    throw refusals.connectionExpired(name)
   })
-  if (credential?.type !== "oauth") throw refusals.notConnected()
+  if (!credential) throw refusals.notConnected(name)
+  return credential
+}
+
+/** An API key saved for OpenAI is never used, because it costs money apart from ChatGPT. */
+async function signIn(ctx: Pick<Plugin.Context, "integration">) {
+  const credential = await connected(ctx, "openai")
+  if (credential.type !== "oauth") throw refusals.notConnected()
   if (credential.methodID === "chatgpt-token-sharing") return { credential, codex: false }
   if (CODEX_METHODS.has(credential.methodID)) return { credential, codex: true }
   throw refusals.notConnected()
+}
+
+async function openCodeKey(ctx: Pick<Plugin.Context, "integration">) {
+  const credential = await connected(ctx, "opencode")
+  if (credential.type === "oauth") return credential.access
+  return credential.type === "key" ? credential.key : undefined
 }
 
 /** The image edit as JSON with data URLs: the Codex backend takes no multipart form. */
@@ -114,16 +129,18 @@ export async function upstreamRequest(input: {
     return JSON.stringify(body)
   }
 
-  if (account.type === "key") {
-    const key = await input.keys.read(source.account, account, input.client)
+  if (account.type === "key" || account.integration === "opencode") {
+    const key =
+      account.type === "key" ? await input.keys.read(source.account, account, input.client) : await openCodeKey(ctx)
     if (!key) throw refusals.noKey()
     headers.set("authorization", `Bearer ${key}`)
-    if (session.affinity) headers.set("x-opencode-session", session.affinity)
+    // Go refuses a request without it. One that isn't part of a conversation gets its own.
+    headers.set("x-opencode-session", session.affinity ?? randomUUID())
     const url = `${account.baseURL}/${endpoint}`
     return { url, headers, body: payload instanceof FormData ? payload : json(payload) }
   }
 
-  const { credential, codex } = await signIn(ctx, account.integration)
+  const { credential, codex } = await signIn(ctx)
   headers.set("authorization", `Bearer ${credential.access}`)
   // What OpenCode's own OpenAI and ChatGPT plugins send with each kind of sign-in.
   if (session.affinity) headers.set("session-id", session.affinity)

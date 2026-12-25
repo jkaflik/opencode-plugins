@@ -3,7 +3,7 @@ import { findClient, type Account, type Client, type Config, type ConfigFile } f
 import { attachments, sealOf } from "./fit"
 import { object, type Json } from "./json"
 import { allowedSources, homeOf, isReady, listModels, type OpenCatalog } from "./models"
-import { errorCode, Refusal, refusalFor, refusals } from "./refusal"
+import { errorCode, Refusal, refusalFor, refusals, voiceOf } from "./refusal"
 import { readUsage, relay } from "./relay"
 import { nameOf, type SettingsFile, type Source } from "./settings"
 import type { Endpoint, Payload } from "./upstream"
@@ -79,9 +79,9 @@ export function createHandler(gateway: Gateway) {
     // Only names from the settings count. A provider's own model ID or an "account/model" gets the same answer as a typo.
     if (!model || (model.type === "image") !== endpoint.startsWith("images/")) throw refusals.unknownModel()
     const allowed = allowedSources(model, client).filter(source => {
-      const { type } = config.accounts.get(source.account)!
+      const account = config.accounts.get(source.account)!
       // ChatGPT sign-ins only speak the Responses API.
-      return type === "key" || (type === "connection" && endpoint !== "chat/completions")
+      return account.type !== "direct" && (voiceOf(account) !== "chatgpt" || endpoint !== "chat/completions")
     })
     if (allowed.length === 0) throw refusals.unknownModel()
 
@@ -122,7 +122,7 @@ export function createHandler(gateway: Gateway) {
       return log.answer(new Response(response.body, { status: response.status, headers }))
     }
     const rewrite = (event: Json) => {
-      const refusal = refusalFor(account.type, { body: event })
+      const refusal = refusalFor(voiceOf(account), { body: event })
       if (!refusal) return undefined
       gateway.health.note(source, refusal)
       log.set({ code: errorCode(event), refused: refusal.code })

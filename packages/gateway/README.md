@@ -53,15 +53,21 @@ The gateway speaks plain HTTP. Keep its port on a private network and let in onl
 {
   "accounts": {
     "chatgpt": { "type": "connection", "integration": "openai", "name": "ChatGPT" },
+    "go": {
+      "type": "connection",
+      "integration": "opencode",
+      "provider": "opencode-go",
+      "baseURL": "https://opencode.ai/inference/go/openai/v1"
+    },
     "console": { "type": "key", "baseURL": "https://opencode.ai/inference/openai/v1", "shared": true, "key": "opencode" },
     "free": { "type": "direct", "provider": "opencode" }
   },
   "clients": {
-    "anna": { "keyHash": "sha256:<64 hex digits>", "accounts": ["console", "free"] }
+    "anna": { "keyHash": "sha256:<64 hex digits>", "accounts": ["go", "console", "free"] }
   },
   "default": "szybki",
   "models": [
-    { "id": "szybki", "name": "Szybki", "effort": "low", "sources": ["chatgpt/gpt-6-luna", "console/gpt-6-luna"] },
+    { "id": "szybki", "name": "Szybki", "effort": "low", "sources": ["chatgpt/gpt-6-luna", "go/kimi-k3.2-flash"] },
     { "id": "darmowy", "name": "Darmowy", "sources": ["free/deepseek-v4.1-flash-free"] },
     { "id": "obrazki", "name": "Obrazki", "type": "image", "sources": ["console/gpt-image-2.5-sunburst"] }
   ]
@@ -69,7 +75,7 @@ The gateway speaks plain HTTP. Keep its port on a private network and let in onl
 ```
 
 - **`accounts`**: where models come from.
-  - `connection` uses the ChatGPT sign-in saved in OpenCode.
+  - `connection` uses a sign-in saved in OpenCode, which renews it. With `"integration": "openai"` it is ChatGPT. With `"integration": "opencode"` it is an OpenCode account, where one sign-in opens both Go and the models paid from the balance, each at its own `baseURL`. Everyone then shares the limits of Go and the balance. To give the others a budget of their own, use a `key` account.
   - `key` calls an OpenAI-compatible API with the key from the file `<keysDirectory>/<account>-<client>`, here `console-anna`. With `"shared": true` everyone uses one key, from `<key>.shared`, and so one spending limit. Accounts with the same `key` share it.
   - `direct` is for free models, which their provider only gives to OpenCode itself. The gateway never asks them. It tells the instances which ones to offer, and each asks by itself. They can't stand in for others.
   - `name` is for the admin, and `provider` is the one in OpenCode's catalog that describes the models.

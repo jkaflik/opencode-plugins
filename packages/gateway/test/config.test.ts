@@ -24,6 +24,10 @@ describe("a config that isn't right is refused as a whole", () => {
       value => ({ ...value, accounts: { ...value.accounts, x: { type: "connection", integration: "anthropic" } } }),
       /accounts\.x\.integration/,
     ],
+    "an OpenCode sign-in without an address": [
+      value => ({ ...value, accounts: { ...value.accounts, x: { type: "connection", integration: "opencode" } } }),
+      /accounts\.x\.baseURL must be an HTTP\(S\) URL/,
+    ],
     "an address that isn't HTTP": [
       value => ({ ...value, accounts: { ...value.accounts, x: { type: "key", baseURL: "file:///etc" } } }),
       /accounts\.x\.baseURL/,

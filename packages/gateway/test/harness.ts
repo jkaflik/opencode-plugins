@@ -14,6 +14,7 @@ export const SECRETS = {
   familyConsole: "console-key-of-the-family",
   adminConsole: "console-key-of-the-admin",
   chatgpt: "access-token-of-the-admin",
+  opencode: "access-token-of-opencode",
   signing: "secret-that-signs-keys",
   sharedConsole: "console-key-for-everyone",
   text: "a-private-sentence",
@@ -22,6 +23,7 @@ export const SECRETS = {
 export const keyHash = (key: string) => `sha256:${createHash("sha256").update(key).digest("hex")}`
 
 export const CONSOLE = "https://console.test/openai/v1"
+export const GO = "https://go.test/openai/v1"
 export const CODEX = "https://chatgpt.com/backend-api/codex"
 export const OPENAI = "https://api.openai.com/v1"
 
@@ -164,6 +166,11 @@ export async function start(settings = config()) {
     credential: signIn("chatgpt-browser") as Credential | Error,
     connected: true,
   }
+  const opencode = {
+    credential: { ...signIn("device"), access: SECRETS.opencode } as Credential | Error,
+    connected: true,
+  }
+  const signIns: Record<string, typeof openai> = { openai, opencode }
   /** The methods the plugin registered, called as an app calls them. */
   const rpc = {
     handlers: {} as Record<string, (input: object, context: object) => Promise<any>>,
@@ -186,10 +193,11 @@ export async function start(settings = config()) {
     experimental: { generate: { text: () => rpc.free() } },
     integration: {
       connection: {
-        active: async (id: string) => (id === "openai" && openai.connected ? { id: "connection" } : undefined),
-        resolve: async () => {
-          if (openai.credential instanceof Error) throw openai.credential
-          return openai.credential
+        active: async (id: string) => (signIns[id]?.connected ? { id } : undefined),
+        resolve: async ({ id }: { id: string }) => {
+          const { credential } = signIns[id]
+          if (credential instanceof Error) throw credential
+          return credential
         },
       },
     },
@@ -218,7 +226,7 @@ export async function start(settings = config()) {
       headers,
     })
   }
-  return { directory, url, port, ctx, openai, catalog, setup, send, writeConfig, writeKey, keysDirectory, stateDirectory, configFile, rpc }
+  return { directory, url, port, ctx, openai, opencode, catalog, setup, send, writeConfig, writeKey, keysDirectory, stateDirectory, configFile, rpc }
 }
 
 /** The gateway with its plugin already running. */
