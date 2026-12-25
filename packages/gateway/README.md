@@ -1,10 +1,11 @@
 # OpenCode Gateway
 
-Server plugin that lets other OpenCode instances use models through this one's accounts. A family member's OpenCode sees a few friendly names, such as "Szybki", and holds only a key to the gateway. The ChatGPT sign-in and the providers' keys stay here. The admin decides in an app what stands behind each name.
+Server plugin that lets other OpenCode instances use models through this one's accounts. A family member's OpenCode sees a few friendly names, such as "Szybki", and holds only a key to the gateway. The sign-ins and the providers' keys stay here. The admin decides in an app what stands behind each name.
 
 ```
 client's OpenCode → gateway key → plugin in the admin's OpenCode process
                                     ├─ chatgpt: the ChatGPT sign-in OpenCode keeps
+                                    ├─ go: the OpenCode sign-in it keeps
                                     └─ console: a Console key, one for all or one for each client
 ```
 
