@@ -5,6 +5,12 @@ const TIME_ZONE = "Europe/Warsaw"
 const DAY = 24 * 60 * 60 * 1000
 
 /**
+ * Why a source didn't answer. `limit` and `credit` pass with time or money, `account` needs the admin, `refused` means
+ * that this account can't use the model. Without a reason the request itself is wrong, and nobody else would take it.
+ */
+export type Reason = "limit" | "credit" | "account" | "refused" | "unreachable"
+
+/**
  * An answer the person using OpenCode reads as it is, so it's short, plain Polish. The shape is OpenAI's.
  *
  * OpenCode retries a failed request up to ten times unless the answer says `x-should-retry: false`, and replaces the
@@ -19,6 +25,7 @@ export class Refusal extends Error {
     readonly retry = false,
     /** When a used-up limit renews. An app reads it from the body, to say it in its own words. */
     readonly resetsAt?: Date,
+    readonly reason?: Reason,
   ) {
     super(message)
   }
@@ -45,11 +52,13 @@ export class Refusal extends Error {
   }
 }
 
-const invalid = (status: number, code: string, message: string) =>
-  new Refusal(status, "invalid_request_error", code, message)
-const limit = (message: string, resetsAt?: Date) =>
-  new Refusal(429, "insufficient_quota", "insufficient_quota", message, false, resetsAt)
-const account = (message: string) => invalid(503, "account_not_ready", message)
+const invalid = (status: number, code: string, message: string, reason?: Reason) =>
+  new Refusal(status, "invalid_request_error", code, message, false, undefined, reason)
+const limit = (message: string, resetsAt?: Date, reason: Reason = "limit") =>
+  new Refusal(429, "insufficient_quota", "insufficient_quota", message, false, resetsAt, reason)
+const account = (message: string) => invalid(503, "account_not_ready", message, "account")
+const away = (status: number, code: string, message: string) =>
+  new Refusal(status, "server_error", code, message, true, undefined, "unreachable")
 
 export const refusals = {
   unknownKey: () =>
@@ -59,17 +68,17 @@ export const refusals = {
       "invalid_api_key",
       "Ten klucz dostępu nie działa. Poproś administratora o nowy.",
     ),
-  unknownModel: () => invalid(404, "model_not_found", "Ten model nie jest dostępny. Wybierz inny z listy."),
+  unknownModel: () => invalid(404, "model_not_found", "Ten model nie jest dostępny. Wybierz inny z listy.", "refused"),
   unknownEndpoint: () => invalid(404, "unknown_endpoint", "Bramka modeli nie obsługuje tego adresu."),
   invalidBody: () => invalid(400, "invalid_body", "Bramka modeli nie rozumie tego zapytania."),
   tooLarge: () => invalid(413, "request_too_large", "Ta wiadomość jest za duża. Usuń część załączników."),
   noConfig: () =>
     new Refusal(503, "server_error", "not_configured", "Bramka modeli nie jest jeszcze gotowa. Spróbuj za chwilę.", true),
-  unreachable: () =>
-    new Refusal(502, "server_error", "upstream_unreachable", "Modele chwilowo nie odpowiadają. Spróbuj za chwilę.", true),
+  unreachable: () => away(502, "upstream_unreachable", "Modele chwilowo nie odpowiadają. Spróbuj za chwilę."),
   notConnected: () => account("Konto ChatGPT nie jest połączone. Daj znać administratorowi."),
   connectionExpired: () => account("Połączenie z kontem ChatGPT wygasło. Daj znać administratorowi."),
   noKey: () => account("Nie masz jeszcze klucza do tego modelu. Daj znać administratorowi."),
+  freeLimit: () => limit("Wykorzystano limit darmowych modeli. Spróbuj ponownie później."),
   keyRejected: () => account("Twój klucz do tego modelu przestał działać. Daj znać administratorowi."),
 }
 
@@ -132,8 +141,8 @@ const KEY_LIMIT = new Set(["GoUsageLimitError", "FreeUsageLimitError", "FreeLimi
 const KEY_CREDIT = new Set(["CreditLimitExceeded", "CreditsError", "insufficient_quota", "billing_error"])
 
 /**
- * What to tell the person when an account itself refused: a used-up limit, a missing right or a dead sign-in. Such an
- * answer never moves on to the next target. Any other failure gives undefined and reaches the client unchanged.
+ * What to tell the person when an account itself refused: a used-up limit, a missing right or a dead sign-in. Any other
+ * failure gives undefined.
  *
  * A stream's error event has no status; its codes alone decide.
  */
@@ -150,18 +159,15 @@ export function refusalFor(
 
   if (type === "connection") {
     if (has(CHATGPT_LIMIT)) return limit(`Wykorzystano limit konta ChatGPT.${renews}`, resetsAt)
-    if (codes.includes("usage_not_included")) return limit("Abonament ChatGPT nie obejmuje tego modelu. Wybierz inny.")
+    if (codes.includes("usage_not_included"))
+      return limit("Abonament ChatGPT nie obejmuje tego modelu. Wybierz inny.", undefined, "refused")
+    if (failure.status === 404 || (failure.status === 400 && /model.*not supported/i.test(String(body.detail))))
+      return invalid(404, "model_not_found", "Konto ChatGPT nie ma tego modelu. Wybierz inny.", "refused")
     if (failure.status === 401 || has(CHATGPT_SIGN_IN)) return refusals.connectionExpired()
     if (has(CHATGPT_BUSY))
-      return new Refusal(
-        503,
-        "server_error",
-        "account_busy",
-        "Konto ChatGPT jest chwilowo niedostępne. Spróbuj za chwilę.",
-        true,
-      )
+      return away(503, "account_busy", "Konto ChatGPT jest chwilowo niedostępne. Spróbuj za chwilę.")
     if (failure.status === 403 || codes.some(code => /^(subscription_sharing|chatpass_v2)_/.test(code)))
-      return invalid(400, "account_refused", "Konto ChatGPT nie przyjęło tego zapytania. Wybierz inny model.")
+      return invalid(400, "account_refused", "Konto ChatGPT nie przyjęło tego zapytania. Wybierz inny model.", "refused")
     return undefined
   }
 
@@ -171,11 +177,12 @@ export function refusalFor(
         ? `Wykorzystano limit wydatków na ten model.${renews} Możesz wybrać inny.`
         : `Wykorzystano limit wydatków na modele.${renews}`,
       resetsAt,
+      "credit",
     )
   if (has(KEY_LIMIT)) return limit(`Wykorzystano limit na modele.${renews}`, resetsAt)
   if (failure.status === 402 || has(KEY_CREDIT))
-    return limit("Skończyły się środki na modele. Daj znać administratorowi.")
+    return limit("Skończyły się środki na modele. Daj znać administratorowi.", undefined, "credit")
   if (failure.status === 401) return refusals.keyRejected()
-  if (failure.status === 403) return refusals.unknownModel()
+  if (failure.status === 403 || failure.status === 404) return refusals.unknownModel()
   return undefined
 }

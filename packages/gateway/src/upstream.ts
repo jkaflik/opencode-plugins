@@ -1,9 +1,12 @@
 import type { Plugin } from "@opencode/plugin"
 import { promisify } from "node:util"
 import { zstdCompress } from "node:zlib"
-import { readKey, type Account, type Target } from "./config"
+import type { Account } from "./config"
+import { sealOf, unseal, withEffort } from "./fit"
 import type { Json } from "./json"
+import type { Keys } from "./keys"
 import { refusals } from "./refusal"
+import type { Effort, Source } from "./settings"
 
 export type Endpoint = "responses" | "chat/completions" | "images/generations" | "images/edits"
 export type Payload = Json | FormData
@@ -75,23 +78,33 @@ function withModel(payload: Payload, model: string): Payload {
   return form
 }
 
-/**
- * The request for one target, in the format it came in. Throws the refusal to show when the account isn't ready, which
- * ends the request: a missing key or sign-in never moves on to another account.
- */
+/** OpenAI refuses thoughts that others left in plain text. */
+const readsThoughts = (account: Account, model: string) => account.provider !== "openai" && !/^gpt/.test(model)
+
+function fitted({ payload, endpoint, source, account, effort, efforts }: Parameters<typeof upstreamRequest>[0]): Payload {
+  if (payload instanceof FormData || endpoint.startsWith("images/")) return payload
+  const next = withEffort(payload, endpoint === "chat/completions", effort, efforts)
+  if (endpoint !== "responses" || !Array.isArray(next.input)) return next
+  return { ...next, input: unseal(next.input, sealOf(source), readsThoughts(account, source.model)) }
+}
+
+/** The request for one source, in the format it came in. Throws the refusal to show when the account isn't ready. */
 export async function upstreamRequest(input: {
   readonly ctx: Pick<Plugin.Context, "app" | "integration">
-  readonly keysDirectory: string
+  readonly keys: Keys
   readonly client: string
-  readonly target: Target
-  readonly account: Account
+  readonly source: Source
+  readonly account: Exclude<Account, { type: "direct" }>
   readonly endpoint: Endpoint
   readonly payload: Payload
   readonly headers: Headers
+  /** How long to think unless the request says, and what the source supports if the catalog knows it. */
+  readonly effort?: Effort
+  readonly efforts?: readonly string[]
 }): Promise<{ url: string; headers: Headers; body: string | FormData | Uint8Array<ArrayBuffer> }> {
-  const { ctx, account, endpoint, target } = input
+  const { ctx, account, endpoint, source } = input
   const session = sessionOf(input.headers)
-  const payload = withModel(input.payload, target.model)
+  const payload = withModel(fitted(input), source.model)
   const headers = new Headers({
     accept: input.headers.get("accept") ?? "*/*",
     "user-agent": `opencode/${ctx.app.channel}/${ctx.app.version}/${ctx.app.name}`,
@@ -102,7 +115,7 @@ export async function upstreamRequest(input: {
   }
 
   if (account.type === "key") {
-    const key = await readKey(input.keysDirectory, target.account, input.client, account.shared)
+    const key = await input.keys.read(source.account, account, input.client)
     if (!key) throw refusals.noKey()
     headers.set("authorization", `Bearer ${key}`)
     if (session.affinity) headers.set("x-opencode-session", session.affinity)

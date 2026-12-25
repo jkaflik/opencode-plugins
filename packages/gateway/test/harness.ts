@@ -35,11 +35,11 @@ export const config = () => ({
     family: { keyHash: keyHash(SECRETS.family), accounts: ["console"] },
     admin: { keyHash: keyHash(SECRETS.admin), accounts: ["chatgpt", "console"] },
   } as Record<string, object>,
-  models: {
-    szybki: { name: "Szybki", targets: ["chatgpt/gpt-fast", "console/gpt-fast"] },
-    prywatny: { name: "Prywatny", targets: ["chatgpt/gpt-private"] },
-    obrazki: { name: "Obrazki", type: "image", targets: ["chatgpt/gpt-image-2", "console/gpt-image-2"] },
-  } as Record<string, object>,
+  models: [
+    { id: "szybki", name: "Szybki", sources: ["chatgpt/gpt-fast", "console/gpt-fast"] },
+    { id: "prywatny", name: "Prywatny", sources: ["chatgpt/gpt-private"] },
+    { id: "obrazki", name: "Obrazki", type: "image", sources: ["chatgpt/gpt-image-2", "console/gpt-image-2"] },
+  ] as Record<string, unknown>[],
 })
 
 export interface Call {
@@ -149,6 +149,7 @@ export async function start(settings = config()) {
   cleanups.push(() => rm(directory, { recursive: true }))
   const configFile = join(directory, "config.json")
   const keysDirectory = join(directory, "keys")
+  const stateDirectory = join(directory, "state")
   await mkdir(keysDirectory)
   const writeConfig = (value: object | string) =>
     writeFile(configFile, typeof value === "string" ? value : JSON.stringify(value))
@@ -163,11 +164,26 @@ export async function start(settings = config()) {
     credential: signIn("chatgpt-browser") as Credential | Error,
     connected: true,
   }
+  /** The methods the plugin registered, called as an app calls them. */
+  const rpc = {
+    handlers: {} as Record<string, (input: object, context: object) => Promise<any>>,
+    async call(method: string, input: object = {}) {
+      const error = (type: string, message: string, data: object) => ({ type, message, data })
+      const output = await rpc.handlers[method](input, { error })
+      // OpenCode refuses anything that isn't plain JSON, such as a field that is undefined.
+      expect(output).toStrictEqual(JSON.parse(JSON.stringify(output)))
+      return output
+    },
+    /** What the free models answer. */
+    free: async (): Promise<unknown> => ({ text: "działa" }),
+  }
   const catalog = { available: [] as object[], all: [] as object[] }
   const ctx = {
     app: { name: "cli", channel: "test", version: "1.2.3" },
     location: { directory },
-    options: { directory, port, configFile, keysDirectory } as Record<string, unknown>,
+    options: { directory, port, configFile, keysDirectory, stateDirectory } as Record<string, unknown>,
+    rpc: { register: async (_: object, handlers: typeof rpc.handlers) => void (rpc.handlers = handlers) },
+    experimental: { generate: { text: () => rpc.free() } },
     integration: {
       connection: {
         active: async (id: string) => (id === "openai" && openai.connected ? { id: "connection" } : undefined),
@@ -202,7 +218,7 @@ export async function start(settings = config()) {
       headers,
     })
   }
-  return { directory, url, port, ctx, openai, catalog, setup, send, writeConfig, writeKey, keysDirectory, configFile }
+  return { directory, url, port, ctx, openai, catalog, setup, send, writeConfig, writeKey, keysDirectory, stateDirectory, configFile, rpc }
 }
 
 /** The gateway with its plugin already running. */

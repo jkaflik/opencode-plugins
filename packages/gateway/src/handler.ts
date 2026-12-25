@@ -1,10 +1,12 @@
-import type { Plugin } from "@opencode/plugin"
+import { askSource, mayMoveOn, tellingOf, type Gateway as Asking, type Outcome } from "./ask"
 import { findClient, type Account, type Client, type Config, type ConfigFile } from "./config"
-import { object, parseObject, type Json } from "./json"
-import { allowedTargets, listModels, type Catalog } from "./models"
+import { attachments, sealOf } from "./fit"
+import { object, type Json } from "./json"
+import { allowedSources, homeOf, isReady, listModels, type OpenCatalog } from "./models"
 import { errorCode, Refusal, refusalFor, refusals } from "./refusal"
 import { readUsage, relay } from "./relay"
-import { upstreamRequest, type Endpoint, type Payload } from "./upstream"
+import { nameOf, type SettingsFile, type Source } from "./settings"
+import type { Endpoint, Payload } from "./upstream"
 
 export const MAX_BODY = 40 * 1024 * 1024
 
@@ -59,11 +61,10 @@ function answerHeaders(headers: Headers) {
   return kept
 }
 
-export interface Gateway {
-  readonly ctx: Pick<Plugin.Context, "app" | "integration">
+export interface Gateway extends Asking {
   readonly config: ConfigFile
-  readonly keysDirectory: string
-  readonly catalog: Catalog
+  readonly settings: SettingsFile
+  readonly openCatalog: OpenCatalog
 }
 
 export function createHandler(gateway: Gateway) {
@@ -72,72 +73,64 @@ export function createHandler(gateway: Gateway) {
       throw error instanceof Refusal ? error : refusals.invalidBody()
     })
     const name = payload instanceof FormData ? payload.get("model") : payload.model
-    const model = typeof name === "string" ? config.models.get(name) : undefined
+    const settings = await gateway.settings.read(config)
+    const model = settings.models.find(({ id }) => id === name)
     log.set({ model: model?.id ?? JSON.stringify(String(name).slice(0, 80)) })
-    // Only names from the config count. A provider's own model ID or an "account/model" gets the same answer as a typo.
+    // Only names from the settings count. A provider's own model ID or an "account/model" gets the same answer as a typo.
     if (!model || (model.type === "image") !== endpoint.startsWith("images/")) throw refusals.unknownModel()
-    const targets = allowedTargets(model, client).filter(
+    const allowed = allowedSources(model, client).filter(source => {
+      const { type } = config.accounts.get(source.account)!
       // ChatGPT sign-ins only speak the Responses API.
-      target => endpoint !== "chat/completions" || config.accounts.get(target.account)?.type === "key",
-    )
-    if (targets.length === 0) throw refusals.unknownModel()
+      return type === "key" || (type === "connection" && endpoint !== "chat/completions")
+    })
+    if (allowed.length === 0) throw refusals.unknownModel()
 
-    const failed: string[] = []
-    for (const target of targets) {
-      const account = config.accounts.get(target.account)!
-      log.set({ target: `${target.account}/${target.model}` })
-      const { url, ...init } = await upstreamRequest({
-        ctx: gateway.ctx,
-        keysDirectory: gateway.keysDirectory,
-        client: client.name,
-        target,
-        account,
-        endpoint,
-        payload,
-        headers: request.headers,
-      })
-      const options: BunFetchRequestInit = {
-        ...init,
-        method: "POST",
-        // The person leaving ends the request upstream too. OpenCode has its own limits on how long it waits, so Bun's
-        // five minutes stay off.
-        signal: request.signal,
-        timeout: false,
-        // Following a redirect would carry the key somewhere else.
-        redirect: "error",
-      }
-      const response = await fetch(url, options).catch((error: { code?: unknown }) => String(error.code ?? "unreachable"))
-      if (request.signal.aborted) {
-        log.set({ closed: "client" })
-        return log.answer(new Response(null, { status: 499 }))
-      }
-      if (typeof response !== "string") {
-        if (response.ok && response.body) return stream(response, account, request.signal, log)
-        const body = await response.text().catch(() => "")
-        const details = parseObject(body)
-        const { status, headers } = response
-        const refusal = refusalFor(account.type, { status, body: details, headers })
-        if (refusal || status < 500 || target === targets.at(-1)) {
-          log.set({ upstream: status, code: errorCode(details) })
-          if (refusal) throw refusal
-          return log.answer(new Response(body, { status, headers: answerHeaders(headers) }))
-        }
-      }
-      failed.push(`${target.account}:${typeof response === "string" ? response : response.status}`)
-      log.set({ failed: failed.join(",") })
+    const catalog = await gateway.openCatalog()
+    const attached = payload instanceof FormData || model.type === "image" ? new Set<string>() : attachments(payload)
+    const able = allowed.filter(source => {
+      const info = catalog.find(config.accounts.get(source.account)!, source.model)
+      return !info || Array.from(attached).every(kind => info.capabilities.input.includes(kind))
+    })
+    // When nobody reads it, the provider explains it better.
+    const sources = able.length > 0 ? able : allowed
+
+    const failures: Extract<Outcome, { refusal: Refusal }>[] = []
+    for (const source of sources) {
+      const last = source === sources.at(-1)
+      log.set({ source: nameOf(source), upstream: undefined, code: undefined })
+      const outcome = await askSource(
+        gateway,
+        source,
+        { config, client, catalog, endpoint, payload, headers: request.headers, effort: model.effort, signal: request.signal },
+        !last && endpoint === "responses",
+      )
+      if (!("refusal" in outcome)) return passOn(outcome.answer, source, config.accounts.get(source.account)!, request.signal, log)
+      failures.push(outcome)
+      log.set({ failed: failures.map((failure, index) => `${sources[index].account}:${failure.note}`).join(","), code: outcome.code })
+      if (!mayMoveOn(outcome.refusal, model.pastLimit)) break
     }
-    throw refusals.unreachable()
+    const { refusal, answer } = tellingOf(failures)
+    // The provider's own words, when they aren't about an account.
+    if (answer && refusal.reason === "unreachable" && !answer.ok) return passOn(answer, sources[0], undefined, request.signal, log)
+    throw refusal
   }
 
-  function stream(response: Response, account: Account, signal: AbortSignal, log: LogLine) {
+  function passOn(response: Response, source: Source, account: Account | undefined, signal: AbortSignal, log: LogLine) {
+    const headers = answerHeaders(response.headers)
+    if (!response.body || !account || !response.ok) {
+      log.set({ upstream: response.status })
+      return log.answer(new Response(response.body, { status: response.status, headers }))
+    }
     const rewrite = (event: Json) => {
       const refusal = refusalFor(account.type, { body: event })
       if (!refusal) return undefined
+      gateway.health.note(source, refusal)
       log.set({ code: errorCode(event), refused: refusal.code })
       return refusal.event(event)
     }
-    const body = relay(response.body!, {
+    const body = relay(response.body, {
       rewrite: response.headers.get("content-type")?.includes("text/event-stream") ? rewrite : undefined,
+      mark: sealOf(source),
       end(ending, tail) {
         // Whoever leaves first breaks the other side as well, so the signal tells who it was.
         if (ending !== "done") log.set({ closed: signal.aborted ? "client" : ending })
@@ -145,7 +138,7 @@ export function createHandler(gateway: Gateway) {
         log.write(response.status)
       },
     })
-    return new Response(body, { status: response.status, headers: answerHeaders(response.headers) })
+    return new Response(body, { status: response.status, headers })
   }
 
   return async (request: Request, server?: Pick<Bun.Server<unknown>, "timeout">) => {
@@ -156,12 +149,18 @@ export function createHandler(gateway: Gateway) {
     const log = new LogLine()
     try {
       if (!config) throw refusals.noConfig()
-      const client = await findClient(config, gateway.keysDirectory, request.headers.get("authorization"))
+      const client = await findClient(config, gateway.keys, request.headers.get("authorization"))
       if (!client) throw refusals.unknownKey()
       log.set({ client: client.name })
-      if (pathname === "/v1/models" && request.method === "GET") {
-        log.set({ endpoint: "models" })
-        return log.answer(Response.json(await listModels(config, client, gateway.catalog)))
+      if (request.method === "GET" && (pathname === "/v1/models" || pathname === "/v1/home")) {
+        const [settings, catalog] = await Promise.all([gateway.settings.read(config), gateway.openCatalog()])
+        if (pathname === "/v1/models") {
+          log.set({ endpoint: "models" })
+          return log.answer(Response.json(listModels(config, settings, client, catalog)))
+        }
+        // Every instance asks for it a few times a minute, so it stays out of the log.
+        const ready = (name: string) => isReady(gateway, name, config.accounts.get(name)!, client.name)
+        return Response.json(await homeOf(config, settings, client, catalog, ready))
       }
       const endpoint = request.method === "POST" ? ENDPOINTS[pathname] : undefined
       if (!endpoint) throw refusals.unknownEndpoint()
@@ -170,6 +169,10 @@ export function createHandler(gateway: Gateway) {
       server?.timeout(request, 0)
       return await forward(request, endpoint, config, client, log)
     } catch (error) {
+      if (request.signal.aborted) {
+        log.set({ closed: "client" })
+        return log.answer(new Response(null, { status: 499 }))
+      }
       if (!(error instanceof Refusal)) console.error(`[gateway] ${error instanceof Error ? error.message : error}`)
       const refusal = error instanceof Refusal ? error : refusals.unreachable()
       log.set({ refused: refusal.code })

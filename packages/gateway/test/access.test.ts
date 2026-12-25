@@ -159,12 +159,13 @@ describe("the admin's subscription stays out of reach of a client without it", (
     )
     expect(retry).toBe(false)
 
-    // Not even for someone who may use both accounts.
-    const { accounts, ...rest } = config()
-    await gateway.writeConfig({ ...rest, accounts, models: { szybki: { targets: ["console/a", "chatgpt/b"] } } })
-    await rm(join(gateway.keysDirectory, "console-admin"))
-    await refused(await gateway.send("admin", "/v1/responses", ask), 503, "account_not_ready", /klucza/)
     expect(upstream.calls).toHaveLength(0)
+
+    // Someone who may use both accounts gets the other one, still without anybody else's key.
+    await gateway.writeConfig({ ...config(), models: [{ id: "szybki", sources: ["console/a", "chatgpt/b"] }] })
+    await rm(join(gateway.keysDirectory, "console-admin"))
+    expect((await gateway.send("admin", "/v1/responses", ask)).status).toBe(200)
+    expect(upstream.hosts()).toEqual(["chatgpt.com"])
   })
 
   test("a model that only the subscription serves is neither listed nor answered", async () => {
@@ -221,7 +222,7 @@ describe("the admin's subscription stays out of reach of a client without it", (
       originator: "opencode",
       cookie: "session=1",
     }
-    const body = { ...ask, account: "chatgpt", provider: "chatgpt", targets: ["chatgpt/gpt-fast"] }
+    const body = { ...ask, account: "chatgpt", provider: "chatgpt", sources: ["chatgpt/gpt-fast"] }
     await (await gateway.send("family", "/v1/responses?account=chatgpt", body, { headers })).text()
     const [call] = upstream.calls
     expect(call.url).toBe(`${CONSOLE}/responses`)

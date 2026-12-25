@@ -15,6 +15,7 @@ async function pass(pieces: Uint8Array[], rewrite?: (event: Json) => Json | unde
   const chunks: Uint8Array[] = []
   let tail = ""
   for await (const chunk of relay(body, {
+    mark: "mine:",
     rewrite,
     end: (ending, text) => {
       endings.push(ending)

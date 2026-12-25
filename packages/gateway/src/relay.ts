@@ -1,3 +1,4 @@
+import { seal } from "./fit"
 import { parseObject, type Json } from "./json"
 
 const TAIL = 16 * 1024
@@ -34,6 +35,60 @@ function lastEventEnd(before: Uint8Array, chunk: Uint8Array) {
   return 0
 }
 
+/** An answer that failed before it said anything, and the same answer to pass on when it didn't. */
+export interface Opening {
+  readonly failure?: Json
+  readonly body: ReadableStream<Uint8Array>
+}
+
+const EVENT = /^data: ?(\{.*)$/gm
+const FAILED = new Set(["error", "response.failed"])
+// These only say that the request has arrived.
+const PREAMBLE = new Set(["response.created", "response.queued", "response.in_progress", "response.metadata"])
+
+/**
+ * Waits for the first event that says something. Some providers take a request and refuse it a moment later, inside
+ * the stream, when another source could still answer. After `patience` it stops waiting: the model is thinking.
+ */
+export async function openingOf(body: ReadableStream<Uint8Array>, patience = 3000): Promise<Opening> {
+  const reader = body.getReader()
+  const seen: Uint8Array[] = []
+  const late = new Promise<undefined>(resolve => setTimeout(resolve, patience, undefined))
+  let next = reader.read()
+  let failure: Json | undefined
+  while (true) {
+    const piece = await Promise.race([next, late]).catch(() => undefined)
+    if (!piece || piece.done) break
+    seen.push(piece.value)
+    next = reader.read()
+    // A failed read is reported to whoever reads the body below.
+    next.catch(() => {})
+    const events = Array.from(Buffer.concat(seen).toString("utf8").matchAll(EVENT), match => parseObject(match[1]))
+    const telling = events.find(({ type }) => {
+      const name = String(type)
+      return FAILED.has(name) || (name.startsWith("response.") && !PREAMBLE.has(name))
+    })
+    if (!telling) continue
+    if (FAILED.has(String(telling.type))) failure = telling
+    break
+  }
+  return {
+    failure,
+    body: new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const kept = seen.shift()
+        if (kept) return controller.enqueue(kept)
+        const { done, value } = await next
+        if (done) return controller.close()
+        next = reader.read()
+        next.catch(() => {})
+        controller.enqueue(value)
+      },
+      cancel: reason => reader.cancel(reason),
+    }),
+  }
+}
+
 const ERROR_EVENT = /"type"\s*:\s*"(?:error|response\.failed)"|"error"\s*:\s*\{/
 
 function rewriteErrors(bytes: Buffer, rewrite: Rewrite) {
@@ -54,13 +109,13 @@ function rewriteErrors(bytes: Buffer, rewrite: Rewrite) {
 
 /**
  * Passes an answer on byte for byte. With `rewrite`, the answer is an event stream: each event goes on once it is
- * whole, and `rewrite` may replace the error events, the only bytes that ever change.
+ * whole, `rewrite` may replace the error events, and `mark` goes in front of encrypted thoughts. Nothing else changes.
  */
 export function relay(
   body: ReadableStream<Uint8Array>,
-  options: { readonly rewrite?: Rewrite; readonly end: (ending: Ending, tail: string) => void },
+  options: { readonly rewrite?: Rewrite; readonly mark: string; readonly end: (ending: Ending, tail: string) => void },
 ) {
-  const { rewrite } = options
+  const { rewrite, mark } = options
   const reader = body.getReader()
   // The start of an event whose end hasn't arrived, and its last two bytes, where the blank line may begin.
   let held: Uint8Array[] = []
@@ -97,13 +152,13 @@ export function relay(
         while (true) {
           const { done, value } = await reader.read()
           if (done) {
-            if (rewrite && held.length > 0) send(rewriteErrors(Buffer.concat(held), rewrite))
+            if (rewrite && held.length > 0) send(seal(rewriteErrors(Buffer.concat(held), rewrite), mark))
             controller.close()
             return end("done")
           }
           if (!rewrite) return send(value)
           const whole = wholeEvents(value)
-          if (whole) return send(rewriteErrors(whole, rewrite))
+          if (whole) return send(seal(rewriteErrors(whole, rewrite), mark))
         }
       } catch (error) {
         end("upstream")

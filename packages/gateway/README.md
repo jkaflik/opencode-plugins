@@ -1,21 +1,22 @@
 # OpenCode Gateway
 
-Server plugin that lets other OpenCode instances use models through this one's accounts. A family member's OpenCode sees a few friendly names, such as "Szybki", and holds only a key to the gateway. The ChatGPT sign-in and the Console keys stay here.
+Server plugin that lets other OpenCode instances use models through this one's accounts. A family member's OpenCode sees a few friendly names, such as "Szybki", and holds only a key to the gateway. The ChatGPT sign-in and the providers' keys stay here. The admin decides in an app what stands behind each name.
 
 ```
 client's OpenCode → gateway key → plugin in the admin's OpenCode process
                                     ├─ chatgpt: the ChatGPT sign-in OpenCode keeps
-                                    └─ console: a separate Console key for each client
+                                    └─ console: a Console key, one for all or one for each client
 ```
 
 ## Rules it keeps
 
-- **Only listed accounts.** A client reaches a model only through the accounts in its own `accounts` list. A client without `chatgpt` there never uses the ChatGPT subscription.
-- **No borrowed keys.** A `key` account has one key per client. Without that client's key the request is refused.
-- **Only names from the config.** A provider's own model ID, or a name such as `chatgpt/gpt-5.6-luna`, gets the same answer as a typo.
-- **No surprise costs.** The next target is tried only after a network error or a 5xx, before the first byte of the answer. A used-up limit, a missing key or an expired sign-in ends the request instead.
-- **Plain refusals.** When an account refuses, the person reads one short Polish sentence, such as "Wykorzystano limit konta ChatGPT. Odnowi się dziś o 18:40."
-- **Quiet logs.** Each request is one line with the client, model, target, status and token counts, never a key or a text.
+- **Only listed accounts.** A client reaches a model only through the accounts it may use. A client without `chatgpt` there never uses the ChatGPT subscription.
+- **No borrowed keys.** A `key` account has one key per client, or one for everybody if it says `shared`. Without it the account isn't used.
+- **Only names from the settings.** A provider's own model ID, or a name such as `chatgpt/gpt-6-luna`, gets the same answer as a typo.
+- **The next source stands in** when one doesn't respond, isn't signed in or doesn't have the model. After a used-up limit or budget it does so only with `pastLimit`, because the next one may cost money. Once a part of the answer is out, nothing takes over.
+- **A request fits its source.** A picture goes to the first source that reads pictures. The thinking time is changed to one the source knows. Encrypted thoughts of another source are left out, because a provider refuses the whole conversation over them.
+- **Plain refusals.** When nobody answers, the person reads one short Polish sentence about the first source, such as "Wykorzystano limit konta ChatGPT. Odnowi się dziś o 18:40."
+- **Quiet logs.** Each request is one line with the client, model, source, status and token counts, never a key or a text.
 
 ## Setup
 
@@ -40,6 +41,7 @@ Every setting is a plugin option or an environment variable:
 | `host`          | `GATEWAY_HOST`           | `127.0.0.1`                         | Address to listen on; `0.0.0.0` in a container                 |
 | `configFile`    | `GATEWAY_CONFIG_FILE`    | `/etc/opencode-gateway/config.json` | The config below                                               |
 | `keysDirectory` | `GATEWAY_KEYS_DIRECTORY` | `/etc/opencode-gateway-keys`        | One file per client and `key` account                          |
+| `stateDirectory` | `GATEWAY_STATE_DIRECTORY` | `$XDG_DATA_HOME/opencode-gateway` | The settings and keys the admin gives in the app; back it up    |
 
 The gateway speaks plain HTTP. Keep its port on a private network and let in only the clients.
 
@@ -50,28 +52,42 @@ The gateway speaks plain HTTP. Keep its port on a private network and let in onl
 ```json
 {
   "accounts": {
-    "chatgpt": { "type": "connection", "integration": "openai" },
-    "console": { "type": "key", "baseURL": "https://opencode.ai/inference/openai/v1" }
+    "chatgpt": { "type": "connection", "integration": "openai", "name": "ChatGPT" },
+    "console": { "type": "key", "baseURL": "https://opencode.ai/inference/openai/v1", "shared": true, "key": "opencode" },
+    "free": { "type": "direct", "provider": "opencode" }
   },
   "clients": {
-    "anna": { "keyHash": "sha256:<64 hex digits>", "accounts": ["console"] }
+    "anna": { "keyHash": "sha256:<64 hex digits>", "accounts": ["console", "free"] }
   },
-  "models": {
-    "szybki": { "name": "Szybki", "targets": ["chatgpt/gpt-5.6-luna", "console/gpt-5.6-luna"] },
-    "obrazki": { "name": "Obrazki", "type": "image", "targets": ["chatgpt/gpt-image-2", "console/gpt-image-2.5-sunburst"] }
-  }
+  "default": "szybki",
+  "models": [
+    { "id": "szybki", "name": "Szybki", "effort": "low", "sources": ["chatgpt/gpt-6-luna", "console/gpt-6-luna"] },
+    { "id": "darmowy", "name": "Darmowy", "sources": ["free/deepseek-v4.1-flash-free"] },
+    { "id": "obrazki", "name": "Obrazki", "type": "image", "sources": ["console/gpt-image-2.5-sunburst"] }
+  ]
 }
 ```
 
-- **`accounts`**: `connection` uses the ChatGPT sign-in saved in OpenCode. `key` calls an OpenAI-compatible API with the key from the file `<keysDirectory>/<account>-<client>`, here `console-anna`. With `"shared": true` everyone uses one key, from `<account>.shared`, and so one spending limit.
+- **`accounts`**: where models come from.
+  - `connection` uses the ChatGPT sign-in saved in OpenCode.
+  - `key` calls an OpenAI-compatible API with the key from the file `<keysDirectory>/<account>-<client>`, here `console-anna`. With `"shared": true` everyone uses one key, from `<key>.shared`, and so one spending limit. Accounts with the same `key` share it.
+  - `direct` is for free models, which their provider only gives to OpenCode itself. The gateway never asks them. It tells the instances which ones to offer, and each asks by itself. They can't stand in for others.
+  - `name` is for the admin, and `provider` is the one in OpenCode's catalog that describes the models.
 - **`clients`**: who may connect, and through which accounts. The file holds only a hash of each key, so it isn't secret.
-- **`models`**: the names clients see. `targets` are tried in order, skipping accounts the client may not use.
+- **`models`**: the names clients see, in the order of their menu. `sources` are asked in order, skipping accounts the client may not use. `effort` is the thinking time when the person didn't choose one, and `pastLimit` lets the next source stand in also after a used-up limit.
+- **`default`**: the model of a new conversation.
 
-The config and the key files are read again when they change, without a restart. A config with a mistake is reported in the log, and the last good one stays.
+`default` and `models` count until the admin saves others in the app. The config and the key files are read again when they change, without a restart. A config with a mistake is reported in the log, and the last good one stays.
+
+## For the admin's app
+
+`POST /api/rpc/gateway/<method>` of this OpenCode, described in [`src/rpc.ts`](src/rpc.ts): `overview`, `save`, `check`, `setKey` and `removeKey`. There are no roles. Whoever can reach this OpenCode is the admin, so don't give its password to anybody else. A key can only be put in, never read back.
 
 ## Connecting a client
 
-Put this in the client's global config, because OpenCode also draws images outside a project:
+`GET /v1/home` tells a client everything about the models it can use at the moment: their names, abilities, sources and the default one. The plugin `home-models` in [home-ops](https://github.com/jkaflik/home-ops/tree/main/charts/opencode-agent/files/home-models) turns it into OpenCode's models and follows changes. The instance that runs the gateway can be a client too, with the key from `<stateDirectory>/keys/owner.key`, which opens every account.
+
+Without that plugin, a client can use discovery with fixed names. Put this in the client's global config, because OpenCode also draws images outside a project:
 
 ```jsonc
 {

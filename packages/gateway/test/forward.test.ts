@@ -17,7 +17,7 @@ function live() {
   }
 }
 
-describe("targets are tried in order", () => {
+describe("sources are tried in order", () => {
   test("the next one answers after a network failure or a 5xx", async () => {
     const gateway = await started()
     upstream.reply = call => (call.url.startsWith(CODEX) ? failure(503, { error: { message: "busy" } }) : sse({ ok: 1 }))
@@ -29,7 +29,7 @@ describe("targets are tried in order", () => {
     ])
     expect(upstream.calls[1].headers.get("authorization")).toBe(`Bearer ${SECRETS.adminConsole}`)
     expect(logs.at(-1)).toMatch(
-      /^\[gateway\] client=admin endpoint=responses model=szybki target=console\/gpt-fast failed=chatgpt:503 status=200 ms=\d+$/,
+      /^\[gateway\] client=admin endpoint=responses model=szybki source=console\/gpt-fast failed=chatgpt:503 status=200 ms=\d+$/,
     )
 
     upstream.down.add("chatgpt.com")
@@ -52,7 +52,7 @@ describe("targets are tried in order", () => {
   test("any other answer is final and reaches the client as it came", async () => {
     const gateway = await started()
     const body = { error: { message: "Your input exceeds the context window", code: "context_length_exceeded" } }
-    for (const status of [400, 404, 408, 409, 422, 429]) {
+    for (const status of [400, 408, 409, 422]) {
       upstream.reply = () => failure(status, body, { "retry-after": "7", "set-cookie": "a=b", "x-request-id": "req_1" })
       const response = await gateway.send("admin", "/v1/responses", ask)
       expect(response.status).toBe(status)
@@ -112,7 +112,7 @@ describe("streams", () => {
     await until(() => logs.some(line => line.includes("closed=client")))
   })
 
-  test("leaving before the first byte ends it too, and no other target is tried", async () => {
+  test("leaving before the first byte ends it too, and no other source is tried", async () => {
     const gateway = await started()
     upstream.reply = () => new Promise(() => {})
     const leave = new AbortController()
@@ -308,9 +308,9 @@ describe("the model list", () => {
     return ((await response.json()) as { data: Record<string, unknown>[] }).data
   }
 
-  test("describes a model by what all of the client's targets can do", async () => {
+  test("describes a model by its smallest limits and by all that its sources read", async () => {
     const settings = config()
-    settings.models = { szybki: { name: "Szybki", targets: ["chatgpt/gpt-fast", "console/gpt-small"] } }
+    settings.models = [{ id: "szybki", name: "Szybki", sources: ["chatgpt/gpt-fast", "console/gpt-small"] }]
     const gateway = await started(settings)
     gateway.catalog.available = [
       info("gpt-fast", {}),
@@ -330,9 +330,9 @@ describe("the model list", () => {
         context_length: 200_000,
         max_input_tokens: 272_000,
         max_output_tokens: 32_000,
-        architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+        architecture: { input_modalities: ["text", "image", "pdf"], output_modalities: ["text"] },
         supported_parameters: ["tools", "reasoning"],
-        reasoning: { supported_efforts: ["low", "high"] },
+        reasoning: { supported_efforts: ["low", "high", "max"] },
       },
     ])
     const [own] = await list(gateway, "family")

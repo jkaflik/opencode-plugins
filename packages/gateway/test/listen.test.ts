@@ -91,7 +91,7 @@ describe("a reload", () => {
     const gateway = await start()
     await gateway.setup()
     const file = join(gateway.directory, "newer.json")
-    await Bun.write(file, JSON.stringify({ ...config(), models: { nowy: { targets: ["console/new"] } } }))
+    await Bun.write(file, JSON.stringify({ ...config(), models: [{ id: "nowy", sources: ["console/new"] }] }))
     const newest = await gateway.setup({ configFile: file })
     expect((await gateway.send("family", "/v1/responses", { ...ask, model: "nowy" })).status).toBe(200)
     await newest!()

@@ -1,0 +1,238 @@
+import { describe, expect, test } from "bun:test"
+import { createHmac } from "node:crypto"
+import { readFile, stat, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { CODEX, config, CONSOLE, failure, harness, SECRETS, sse, started, upstream } from "./harness"
+
+harness()
+
+const home = () => ({
+  ...config(),
+  accounts: {
+    chatgpt: { type: "connection", integration: "openai", name: "ChatGPT" },
+    console: { type: "key", baseURL: CONSOLE, shared: true, key: "opencode", name: "OpenCode", provider: "opencode" },
+    go: { type: "key", baseURL: `${CONSOLE}/go`, shared: true, key: "opencode", name: "OpenCode Go", provider: "opencode-go" },
+    free: { type: "direct", name: "Darmowe" },
+  } as Record<string, object>,
+  clients: {},
+  signedClients: { accounts: ["console", "go", "free"] },
+  default: "szybki",
+  models: [
+    { id: "szybki", name: "Szybki", sources: ["chatgpt/gpt-fast", "go/kimi"], effort: "low", pastLimit: true },
+    { id: "prywatny", name: "Prywatny", sources: ["chatgpt/gpt-fast"] },
+    { id: "darmowy", name: "Darmowy", sources: ["free/whale-free", "free/gone-free"] },
+    { id: "obrazki", name: "Obrazki", type: "image", sources: ["console/gpt-image-2"] },
+  ],
+})
+
+const info = (providerID: string, id: string, more: object = {}) => ({
+  providerID,
+  id,
+  name: id.toUpperCase(),
+  type: "chat",
+  status: "active",
+  limit: { context: 400_000, output: 32_000 },
+  capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+  variants: [{ id: "low" }, { id: "high" }],
+  cost: [{ input: 1, output: 2 }],
+  ...more,
+})
+
+async function admin() {
+  const gateway = await started(home() as never)
+  gateway.catalog.available = [
+    info("openai", "gpt-fast", { cost: [] }),
+    info("opencode-go", "kimi", { limit: { context: 200_000, output: 64_000 }, capabilities: { tools: true, input: ["text"] } }),
+    info("opencode", "claude"),
+    info("opencode", "whale-free", { cost: [{ input: 0, output: 0 }] }),
+    info("opencode", "old", { status: "deprecated" }),
+    info("opencode", "judge", { type: "decision" }),
+  ]
+  const signed = `ola.${createHmac("sha256", SECRETS.signing).update("ola").digest("hex")}`
+  await writeFile(join(gateway.keysDirectory, "clients.secret"), SECRETS.signing)
+  const as = (key: string) => ({ headers: { authorization: `Bearer ${key}` } })
+  const owner = async () => readFile(join(gateway.stateDirectory, "keys", "owner.key"), "utf8")
+  const homeFor = async (key: string) => (await gateway.send(undefined, "/v1/home", undefined, as(key))).json() as Promise<any>
+  return { ...gateway, signed, as, owner, homeFor }
+}
+
+const accepting = () => void (upstream.reply = () => failure(404, { error: { code: "model_not_found" } }))
+
+describe("the overview", () => {
+  test("has the settings, who may use what, and the models to choose from", async () => {
+    const gateway = await admin()
+    const { settings, accounts, offers, health } = await gateway.rpc.call("overview")
+    expect(settings.default).toBe("szybki")
+    expect(settings.models[0]).toEqual({
+      id: "szybki", name: "Szybki", type: "chat", sources: ["chatgpt/gpt-fast", "go/kimi"], effort: "low", pastLimit: true,
+    })
+    expect(accounts).toEqual([
+      { id: "chatgpt", name: "ChatGPT", provider: "openai", kind: "connection", family: false, ready: true },
+      { id: "console", name: "OpenCode", provider: "opencode", kind: "key", family: true, ready: false, key: "opencode" },
+      { id: "go", name: "OpenCode Go", provider: "opencode-go", kind: "key", family: true, ready: false, key: "opencode" },
+      { id: "free", name: "Darmowe", provider: "opencode", kind: "direct", family: true, ready: true },
+    ])
+    expect(offers.map((offer: any) => offer.source)).toEqual([
+      "chatgpt/gpt-fast", "console/claude", "go/kimi", "free/whale-free",
+      // In the settings, though the catalog doesn't know it.
+      "free/gone-free", "console/gpt-image-2",
+    ])
+    expect(offers[2]).toEqual({
+      source: "go/kimi", account: "go", model: "kimi", name: "KIMI", type: "chat", images: false, context: 200_000, efforts: ["low", "high"],
+    })
+    expect(health).toEqual({})
+  })
+})
+
+describe("saving", () => {
+  test("counts at once and survives a restart", async () => {
+    const gateway = await admin()
+    const { version, settings } = await gateway.rpc.call("overview")
+    settings.models[0].name = "Błyskawiczny"
+    settings.models.push({ id: "", name: "Do nauki żółwi", type: "chat", sources: [], pastLimit: true })
+    const saved = await gateway.rpc.call("save", { version, settings })
+    expect(saved.settings.models.map((model: any) => model.id)).toEqual(["szybki", "prywatny", "darmowy", "obrazki", "do-nauki-zolwi"])
+    const again = await gateway.rpc.call("overview")
+    expect(again).toMatchObject(saved)
+    await gateway.setup()
+    expect((await gateway.rpc.call("overview")).version).toBe(saved.version)
+    expect((await gateway.homeFor(await gateway.owner())).models[0].name).toBe("Błyskawiczny")
+  })
+
+  test("over somebody else's change is refused, and so is what makes no sense", async () => {
+    const gateway = await admin()
+    const { version, settings } = await gateway.rpc.call("overview")
+    const change = (edit: (value: any) => void) => {
+      const copy = structuredClone(settings)
+      edit(copy)
+      return gateway.rpc.call("save", { version, settings: copy })
+    }
+    const wrong: [(value: any) => void, RegExp][] = [
+      [value => (value.default = "obrazki"), /default/],
+      [value => value.models.pop(), /Image models/],
+      [value => value.models.push({ id: "", name: "Rysunki", type: "image", sources: [] }), /Image models/],
+      [value => value.models[0].sources.push("free/whale-free"), /mixes/],
+      [value => value.models[0].sources.push("nowhere/x"), /unknown account/],
+      [value => (value.models[0].name = " "), /1 to 40/],
+      [value => (value.models[0].name = "darmowy"), /belongs to another/],
+      [value => (value.models[0].effort = "hard"), /effort/],
+    ]
+    for (const [edit, message] of wrong) {
+      const answer = await change(edit)
+      expect(answer.type).toBe("invalid")
+      expect(answer.data.message).toMatch(message)
+    }
+    // Two at the same moment: one of them has to look again.
+    const answers = await Promise.all([change(value => value.models.reverse()), change(value => (value.default = "darmowy"))])
+    expect(answers.map(answer => answer.type)).toEqual([undefined, "changed"])
+  })
+
+  test("a file that broke or names an account that is gone doesn't stop anybody", async () => {
+    const gateway = await admin()
+    const file = join(gateway.stateDirectory, "settings.json")
+    await writeFile(file, "{")
+    expect((await gateway.rpc.call("overview")).settings.default).toBe("szybki")
+    await writeFile(file, JSON.stringify({ default: "x", models: [{ id: "x", name: "X", sources: ["gone/a", "go/kimi"] }] }))
+    expect((await gateway.rpc.call("overview")).settings.models[0].sources).toEqual(["go/kimi"])
+  })
+})
+
+describe("the shared key", () => {
+  test("is asked about first, is saved for the gateway only, and opens every account that needs it", async () => {
+    const gateway = await admin()
+    upstream.reply = () => failure(401, { error: { type: "authentication_error" } })
+    expect(await gateway.rpc.call("setKey", { key: "opencode", value: SECRETS.sharedConsole })).toEqual({ accepted: false })
+    expect(await gateway.rpc.call("setKey", { key: "opencode", value: "two words" })).toEqual({ accepted: false })
+    expect((await gateway.homeFor(gateway.signed)).models.map((model: any) => model.id)).toEqual(["darmowy"])
+
+    accepting()
+    expect(await gateway.rpc.call("setKey", { key: "opencode", value: ` ${SECRETS.sharedConsole}\n` })).toEqual({ accepted: true })
+    const file = join(gateway.stateDirectory, "keys", "opencode.shared")
+    expect(await readFile(file, "utf8")).toBe(SECRETS.sharedConsole)
+    expect((await stat(file)).mode & 0o777).toBe(0o600)
+    const overview = await gateway.rpc.call("overview")
+    expect(overview.accounts.map((account: any) => account.ready)).toEqual([true, true, true, true])
+    expect(JSON.stringify(overview)).not.toContain(SECRETS.sharedConsole)
+
+    await gateway.rpc.call("removeKey", { key: "opencode" })
+    expect((await gateway.rpc.call("overview")).accounts[1].ready).toBe(false)
+    await expect(gateway.rpc.call("setKey", { key: "../x", value: "x" })).rejects.toThrow("No account")
+  })
+
+  test("isn't lost or taken for a wrong one when the provider is away", async () => {
+    const gateway = await admin()
+    upstream.down.add("console.test")
+    await expect(gateway.rpc.call("setKey", { key: "opencode", value: "abc" })).rejects.toThrow("doesn't answer")
+  })
+})
+
+describe("what an instance gets", () => {
+  test("the models it can use now, in order, with a default that works", async () => {
+    const gateway = await admin()
+    const poor = await gateway.homeFor(gateway.signed)
+    expect(poor.default).toBe("darmowy")
+    expect(poor.models).toEqual([
+      expect.objectContaining({
+        id: "darmowy",
+        direct: true,
+        sources: [
+          { providerID: "opencode", id: "whale-free" },
+          { providerID: "opencode", id: "gone-free" },
+        ],
+      }),
+    ])
+
+    accepting()
+    await gateway.rpc.call("setKey", { key: "opencode", value: SECRETS.sharedConsole })
+    const rich = await gateway.homeFor(gateway.signed)
+    expect(rich.default).toBe("szybki")
+    expect(rich.models.map((model: any) => model.id)).toEqual(["szybki", "darmowy", "obrazki"])
+    // Nothing about the subscription they can't use.
+    expect(rich.models[0]).toMatchObject({
+      direct: false,
+      sources: [{ providerID: "opencode-go", id: "kimi" }],
+      can: { context: 200_000, output: 64_000, reads: ["text"], tools: true, efforts: ["low", "high"] },
+    })
+
+    const own = await gateway.homeFor(await gateway.owner())
+    expect(own.models.map((model: any) => model.id)).toEqual(["szybki", "prywatny", "darmowy", "obrazki"])
+    expect(own.models[0].can).toMatchObject({ context: 200_000, output: 32_000, reads: ["text", "image"] })
+  })
+
+  test("a free model is never asked through the gateway", async () => {
+    const gateway = await admin()
+    for (const key of [gateway.signed, await gateway.owner()]) {
+      const response = await gateway.send(undefined, "/v1/responses", { model: "darmowy", input: "x" }, gateway.as(key))
+      expect(response.status).toBe(404)
+    }
+    expect(upstream.calls).toHaveLength(0)
+  })
+})
+
+describe("a check", () => {
+  test("asks the source for one word and remembers how it went", async () => {
+    const gateway = await admin()
+    upstream.reply = () => sse({ type: "response.created" }, { type: "response.completed", response: { usage: {} } })
+    expect(await gateway.rpc.call("check", { source: "chatgpt/gpt-fast" })).toMatchObject({ ok: true, ms: expect.any(Number) })
+    expect(upstream.calls[0].url).toBe(`${CODEX}/responses`)
+    expect(upstream.calls[0].json).toMatchObject({ model: "gpt-fast", stream: true, store: false, reasoning: { effort: "low" } })
+
+    const resets_at = Math.floor(Date.now() / 1000) + 3600
+    upstream.reply = () => failure(429, { error: { type: "usage_limit_reached", resets_at } })
+    const limited = await gateway.rpc.call("check", { source: "chatgpt/gpt-fast" })
+    expect(limited).toMatchObject({ ok: false, code: "limit", resetsAt: resets_at * 1000 })
+    expect(await gateway.rpc.call("check", { source: "go/kimi" })).toMatchObject({ ok: false, code: "account" })
+
+    expect(await gateway.rpc.call("check", { source: "free/whale-free" })).toMatchObject({ ok: true })
+    gateway.rpc.free = async () => {
+      throw new Error("Free usage limit reached")
+    }
+    expect(await gateway.rpc.call("check", { source: "free/whale-free" })).toMatchObject({ ok: false, code: "limit" })
+    const { health } = await gateway.rpc.call("overview")
+    expect(Object.keys(health)).toEqual(["chatgpt/gpt-fast", "go/kimi", "free/whale-free"])
+    expect(health["chatgpt/gpt-fast"]).toEqual(limited)
+
+    for (const source of ["console/gpt-image-2", "console/anything", "nowhere"])
+      await expect(gateway.rpc.call("check", { source })).rejects.toThrow("Only a chat model")
+  })
+})

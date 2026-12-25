@@ -189,13 +189,13 @@ try {
       test: { keyHash: keyHash(KEYS.test), accounts: ["console"] },
       admin: { keyHash: keyHash(KEYS.admin), accounts: ["chatgpt"] },
     },
-    models: {
-      szybki: { name: "Szybki", targets: ["chatgpt/gpt-5.5", "console/gpt-5.5"] },
-      budzet: { targets: ["console/over-budget"] },
-      limit: { targets: ["chatgpt/over-limit"] },
-      limit2: { targets: ["chatgpt/over-limit-in-stream"] },
-      obrazki: { name: "Obrazki", type: "image", targets: ["chatgpt/gpt-image-2", "console/gpt-image-2"] },
-    },
+    models: [
+      { id: "szybki", name: "Szybki", sources: ["chatgpt/gpt-5.5", "console/gpt-5.5"] },
+      { id: "budzet", sources: ["console/over-budget"] },
+      { id: "limit", sources: ["chatgpt/over-limit"] },
+      { id: "limit2", sources: ["chatgpt/over-limit-in-stream"] },
+      { id: "obrazki", name: "Obrazki", type: "image", sources: ["chatgpt/gpt-image-2", "console/gpt-image-2"] },
+    ],
   }
   await writeFile(configFile, JSON.stringify(gateway))
 

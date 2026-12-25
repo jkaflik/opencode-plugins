@@ -91,14 +91,17 @@ describe("both ChatGPT sign-ins get the request OpenCode itself would send", () 
   })
 })
 
-describe("without a working sign-in nothing is sent, not even to the paid account next in line", () => {
+/** A model with no other source, so what the person sees comes from this one. */
+const only = { ...ask, model: "prywatny" }
+
+describe("without a working sign-in nothing is sent", () => {
   const NOT_CONNECTED = "Konto ChatGPT nie jest połączone. Daj znać administratorowi."
   const EXPIRED = "Połączenie z kontem ChatGPT wygasło. Daj znać administratorowi."
 
   test("nobody signed in", async () => {
     const gateway = await started()
     gateway.openai.connected = false
-    const response = await gateway.send("admin", "/v1/responses", ask)
+    const response = await gateway.send("admin", "/v1/responses", only)
     const { retry } = await refused(response, 503, "account_not_ready", NOT_CONNECTED)
     expect(retry).toBe(false)
     expect(upstream.calls).toHaveLength(0)
@@ -113,7 +116,7 @@ describe("without a working sign-in nothing is sent, not even to the paid accoun
       undefined,
     ]) {
       gateway.openai.credential = credential as Credential
-      await refused(await gateway.send("admin", "/v1/responses", ask), 503, "account_not_ready", NOT_CONNECTED)
+      await refused(await gateway.send("admin", "/v1/responses", only), 503, "account_not_ready", NOT_CONNECTED)
     }
     expect(upstream.calls).toHaveLength(0)
   })
@@ -121,7 +124,7 @@ describe("without a working sign-in nothing is sent, not even to the paid accoun
   test("the sign-in can't be renewed", async () => {
     const gateway = await started()
     gateway.openai.credential = new Error("Request failed: 400")
-    await refused(await gateway.send("admin", "/v1/responses", ask), 503, "account_not_ready", EXPIRED)
+    await refused(await gateway.send("admin", "/v1/responses", only), 503, "account_not_ready", EXPIRED)
     expect(upstream.calls).toHaveLength(0)
     expect(logs.some(line => line.includes("the openai sign-in can't be renewed: Request failed: 400"))).toBe(true)
   })
@@ -130,7 +133,7 @@ describe("without a working sign-in nothing is sent, not even to the paid accoun
     const gateway = await started()
     upstream.reply = () => failure(401, { error: { code: "token_revoked", message: "Encountered invalidated oauth token" } })
     const { retry } = await refused(
-      await gateway.send("admin", "/v1/responses", ask),
+      await gateway.send("admin", "/v1/responses", only),
       503,
       "account_not_ready",
       EXPIRED,
@@ -140,7 +143,7 @@ describe("without a working sign-in nothing is sent, not even to the paid accoun
   })
 })
 
-describe("the subscription's limit never moves a request to the paid account", () => {
+describe("what the subscription refuses", () => {
   const resets = () => Math.floor(Date.now() / 1000) + 3 * 24 * 3600
   const LIMIT = /^Wykorzystano limit konta ChatGPT\. Odnowi się \d+ \p{L}+ o \d\d:\d\d\.$/u
   const NO_TIME = "Wykorzystano limit konta ChatGPT. Spróbuj ponownie później."
@@ -149,10 +152,10 @@ describe("the subscription's limit never moves a request to the paid account", (
     const gateway = await started()
     upstream.reply = () =>
       failure(429, { error: { type: "usage_limit_reached", message: "The usage limit has been reached", resets_at: resets() } })
-    const { retry } = await refused(await gateway.send("admin", "/v1/responses", ask), 429, "insufficient_quota", LIMIT)
+    const { retry } = await refused(await gateway.send("admin", "/v1/responses", only), 429, "insufficient_quota", LIMIT)
     expect(retry).toBe(false)
     expect(upstream.hosts()).toEqual(["chatgpt.com"])
-    expect(logs.at(-1)).toMatch(/upstream=429 code=usage_limit_reached refused=insufficient_quota status=429 ms=\d+$/)
+    expect(logs.at(-1)).toMatch(/code=usage_limit_reached failed=chatgpt:429 refused=insufficient_quota status=429 ms=\d+$/)
   })
 
   test("as an HTTP error of token sharing, whatever its status", async () => {
@@ -161,12 +164,12 @@ describe("the subscription's limit never moves a request to the paid account", (
     for (const status of [400, 403, 429, 500, 503])
       for (const kind of ["usage_limit_exceeded", "workplace_individual_usage_limit_exceeded"]) {
         upstream.reply = () => failure(status, { error: { code: `subscription_sharing_${kind}`, message: "Limit" } })
-        await refused(await gateway.send("admin", "/v1/responses", ask), 429, "insufficient_quota", NO_TIME)
+        await refused(await gateway.send("admin", "/v1/responses", only), 429, "insufficient_quota", NO_TIME)
       }
     expect(new Set(upstream.hosts())).toEqual(new Set(["api.openai.com"]))
   })
 
-  test("nor do the subscription's other refusals", async () => {
+  test("for other reasons", async () => {
     const gateway = await started()
     gateway.openai.credential = signIn("chatgpt-token-sharing")
     const answers = {
@@ -182,7 +185,7 @@ describe("the subscription's limit never moves a request to the paid account", (
     }
     for (const [code, status] of Object.entries(answers)) {
       upstream.reply = () => failure(500, { error: { code, message: "English text" } })
-      const response = await gateway.send("admin", "/v1/responses", ask)
+      const response = await gateway.send("admin", "/v1/responses", only)
       const body = await response.text()
       expect([code, response.status]).toEqual([code, status])
       expect(body).toMatch(/kont\p{L}+ ChatGPT/iu)
@@ -204,7 +207,7 @@ describe("the subscription's limit never moves a request to the paid account", (
       response: { id: "resp_1", status: "failed", error: { code, message: "Limit" }, output: [SECRETS.text] },
     }
     upstream.reply = () => sse(delta, failed)
-    const [first, second] = (await (await gateway.send("admin", "/v1/responses", ask)).text()).trim().split("\n\n")
+    const [first, second] = (await (await gateway.send("admin", "/v1/responses", only)).text()).trim().split("\n\n")
     expect(first).toBe(`data: ${JSON.stringify(delta)}`)
     expect(JSON.parse(second.replace("data: ", ""))).toEqual({
       type: "response.failed",
@@ -222,7 +225,7 @@ describe("the subscription's limit never moves a request to the paid account", (
     const event = { type: "error", sequence_number: 2, error: { type: "usage_limit_reached", resets_at: resets() } }
     upstream.reply = () =>
       new Response(`event: error\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } })
-    const text = await (await gateway.send("admin", "/v1/responses", ask)).text()
+    const text = await (await gateway.send("admin", "/v1/responses", only)).text()
     expect(text).toStartWith("event: error\ndata: ")
     expect(text).toEndWith("}\n\n")
     const { error, ...rest } = JSON.parse(text.split("data: ")[1])
@@ -237,6 +240,6 @@ describe("the subscription's limit never moves a request to the paid account", (
       { type: "response.failed", response: { error: { code: "rate_limit_exceeded", message: "Slow down" } } },
     ]
     upstream.reply = () => sse(...events)
-    expect(await (await gateway.send("admin", "/v1/responses", ask)).text()).toBe(await sse(...events).text())
+    expect(await (await gateway.send("admin", "/v1/responses", only)).text()).toBe(await sse(...events).text())
   })
 })

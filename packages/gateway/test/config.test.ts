@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { chmod, rename, rm, symlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { ConfigFile, parseConfig, readKey } from "../src/config"
-import { config, harness, keyHash, logs, refused, SECRETS, started, start, upstream } from "./harness"
+import { ConfigFile, parseConfig } from "../src/config"
+import { Keys } from "../src/keys"
+import { config, CONSOLE, harness, keyHash, logs, refused, SECRETS, started, start, upstream } from "./harness"
 
 harness()
 
@@ -14,7 +15,7 @@ describe("a config that isn't right is refused as a whole", () => {
     "a list": [() => [], /config must be an object/],
     "no accounts": [({ accounts, ...rest }) => rest, /accounts must be an object/],
     "no clients": [({ clients, ...rest }) => rest, /clients must be an object/],
-    "no models": [({ models, ...rest }) => rest, /models must be an object/],
+    "no models": [({ models, ...rest }) => rest, /models must be a list/],
     "an unknown account type": [
       value => ({ ...value, accounts: { ...value.accounts, x: { type: "oauth" } } }),
       /accounts\.x\.type/,
@@ -52,18 +53,35 @@ describe("a config that isn't right is refused as a whole", () => {
       /unknown account: consol/,
     ],
     "a model of an unknown account": [
-      value => ({ ...value, models: { x: { targets: ["openai/gpt"] } } }),
+      value => ({ ...value, models: [{ id: "x", sources: ["openai/gpt"] }] }),
       /unknown account: openai/,
     ],
-    "a target without a model": [value => ({ ...value, models: { x: { targets: ["console/"] } } }), /account\/model/],
-    "a target without an account": [value => ({ ...value, models: { x: { targets: ["gpt"] } } }), /account\/model/],
-    "a model without targets": [value => ({ ...value, models: { x: { name: "X" } } }), /models\.x\.targets/],
-    "a model named like a target": [
-      value => ({ ...value, models: { "console/gpt": { targets: ["console/gpt"] } } }),
+    "a source without a model": [value => ({ ...value, models: [{ id: "x", sources: ["console/"] }] }), /account\/model/],
+    "a source without an account": [value => ({ ...value, models: [{ id: "x", sources: ["gpt"] }] }), /account\/model/],
+    "a model without a list of sources": [value => ({ ...value, models: [{ id: "x", name: "X" }] }), /models\.x\.sources/],
+    "a model twice under one name": [
+      value => ({ ...value, models: [{ id: "x", sources: ["console/gpt", "console/gpt"] }] }),
+      /models\.x\.sources names a model twice/,
+    ],
+    "two models with one name": [
+      value => ({ ...value, models: [{ id: "x", sources: [] }, { id: "y", name: "X", sources: [] }] }),
+      /models\.y\.name belongs to another model/,
+    ],
+    "models that need no account next to others": [
+      value => ({
+        ...value,
+        accounts: { ...value.accounts, free: { type: "direct" } },
+        models: [{ id: "x", sources: ["console/gpt", "free/gpt"] }],
+      }),
+      /models\.x\.sources mixes/,
+    ],
+    "a default that isn't a chat model": [value => ({ ...value, default: "obrazki" }), /default must be/],
+    "a model named like a source": [
+      value => ({ ...value, models: [{ id: "console/gpt", sources: ["console/gpt"] }] }),
       /without "\/"/,
     ],
     "an unknown model type": [
-      value => ({ ...value, models: { x: { type: "video", targets: ["console/gpt"] } } }),
+      value => ({ ...value, models: [{ id: "x", type: "video", sources: ["console/gpt"] }] }),
       /models\.x\.type/,
     ],
     "two clients that would read one key file": [
@@ -77,7 +95,7 @@ describe("a config that isn't right is refused as a whole", () => {
           "b-c": { keyHash: keyHash("1"), accounts: ["a"] },
           c: { keyHash: keyHash("2"), accounts: ["a-b"] },
         },
-        models: {},
+        models: [],
       }),
       /share the key file a-b-c/,
     ],
@@ -107,15 +125,15 @@ describe("a config that isn't right is refused as a whole", () => {
       ["family", "console"],
       ["admin", "chatgpt", "console"],
     ])
-    expect(parsed.models.get("szybki")?.targets).toEqual([
+    expect(parsed.settings.models[0].sources).toEqual([
       { account: "chatgpt", model: "gpt-fast" },
       { account: "console", model: "gpt-fast" },
     ])
-    const nested = { ...config(), models: { x: { targets: ["console/vendor/model"] } } }
-    expect(parseConfig(JSON.stringify(nested)).models.get("x")).toMatchObject({
+    const nested = { ...config(), models: [{ id: "x", sources: ["console/vendor/model"] }] }
+    expect(parseConfig(JSON.stringify(nested)).settings.models[0]).toMatchObject({
       name: "x",
       type: "chat",
-      targets: [{ account: "console", model: "vendor/model" }],
+      sources: [{ account: "console", model: "vendor/model" }],
     })
   })
 })
@@ -124,7 +142,7 @@ describe("a changed file counts without a restart", () => {
   test("the config: a new model, then a broken file, then a removed one", async () => {
     const gateway = await started()
     const settings = config()
-    settings.models = { nowy: { targets: ["console/new"] } }
+    settings.models = [{ id: "nowy", sources: ["console/new"] }]
     await gateway.writeConfig(settings)
     expect((await gateway.send("family", "/v1/responses", { ...ask, model: "nowy" })).status).toBe(200)
     await refused(await gateway.send("family", "/v1/responses", ask), 404, "model_not_found", /model/)
@@ -146,7 +164,7 @@ describe("a changed file counts without a restart", () => {
     const versions = ["one", "two"].map(name => join(directory, `${name}.json`))
     // Same length and close in time, so only the inode tells them apart.
     for (const [index, path] of versions.entries())
-      await writeFile(path, JSON.stringify({ accounts: {}, clients: {}, models: {}, version: index }))
+      await writeFile(path, JSON.stringify({ accounts: {}, clients: {}, models: [], version: index }))
     const point = async (path: string) => {
       await symlink(path, `${configFile}.new`)
       await rename(`${configFile}.new`, configFile)
@@ -186,14 +204,16 @@ test("without a valid config nobody gets in, and the gateway recovers by itself"
 })
 
 test("a key file that isn't one plain key counts as missing, and its text stays out of the log", async () => {
-  const { keysDirectory, writeKey } = await start()
+  const { keysDirectory, stateDirectory, writeKey } = await start()
+  const keys = new Keys(keysDirectory, stateDirectory)
+  const account = { type: "key", baseURL: CONSOLE, shared: false, key: "console", name: "", provider: "" } as const
   for (const text of ["", "\n", `${SECRETS.familyConsole}\nsecond line`, "key with spaces", "zażółć", "a\0b"]) {
     await writeKey("console", "family", text)
-    expect(await readKey(keysDirectory, "console", "family", false)).toBeUndefined()
+    expect(await keys.read("console", account, "family")).toBeUndefined()
   }
   await chmod(join(keysDirectory, "console-family"), 0o000)
-  expect(await readKey(keysDirectory, "console", "family", false)).toBeUndefined()
+  expect(await keys.read("console", account, "family")).toBeUndefined()
   expect(logs.at(-1)).toBe("[gateway] can't read the key file console-family: EACCES")
   expect(logs.join("\n")).not.toContain("spaces")
-  expect(await readKey(keysDirectory, "console", "nobody", false)).toBeUndefined()
+  expect(await keys.read("console", account, "nobody")).toBeUndefined()
 })
