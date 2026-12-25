@@ -8,6 +8,7 @@ Monorepo of OpenCode V2 server plugins managed with Bun workspaces.
 - `packages/linear-agent` — Linear Agent Sessions webhook receiver + Linear MCP (`opencode-linear-agent`)
 - `packages/loom-bot` — ClickHouse Loom MCP plugin using RFC 8693 workload OIDC token exchange (`opencode-loom-bot`)
 - `packages/openbao` — OpenBao KV v2 tools (`openbao_run`, `openbao_check`) using Kubernetes projected ServiceAccount auth with automatic secret redaction (`opencode-openbao`)
+- `packages/gateway` — Serves models from this instance's own accounts to other OpenCode instances, with separate keys and limits per client (`opencode-gateway`)
 
 ## Usage
 
@@ -25,7 +26,8 @@ Reference package directories directly in `opencode.jsonc`:
     "/path/to/opencode-plugins/packages/loom-bot",
     "/path/to/opencode-plugins/packages/slack",
     "/path/to/opencode-plugins/packages/linear-agent",
-    "/path/to/opencode-plugins/packages/openbao"
+    "/path/to/opencode-plugins/packages/openbao",
+    "/path/to/opencode-plugins/packages/gateway"
   ]
 }
 ```

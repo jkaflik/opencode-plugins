@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "scripts": {
-    "test": "bun test packages/slack/test packages/linear-agent/test packages/loom-bot packages/openbao",
+    "test": "bun test packages/slack/test packages/linear-agent/test packages/loom-bot packages/openbao packages/gateway/test",
     "build:slack": "bun --cwd packages/slack run build"
   }
 }
