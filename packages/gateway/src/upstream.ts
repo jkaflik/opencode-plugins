@@ -81,11 +81,11 @@ function scalar(value: string) {
   return /^\d+$/.test(value) ? Number(value) : value
 }
 
-function withModel(payload: Payload, model: string): Payload {
+function withModel(payload: Payload, model: string, extra?: Json): Payload {
   const drop = NO_RESPONSE_FORMAT.test(model)
   if (!(payload instanceof FormData)) {
     const { response_format, ...rest } = payload
-    return drop ? { ...rest, model } : { ...payload, model }
+    return { ...(drop ? rest : payload), ...extra, model }
   }
   const form = new FormData()
   for (const [name, value] of payload) if (!drop || name !== "response_format") form.append(name, value)
@@ -116,10 +116,13 @@ export async function upstreamRequest(input: {
   /** How long to think unless the request says, and what the source supports if the catalog knows it. */
   readonly effort?: Effort
   readonly efforts?: readonly string[]
+  /** What the provider calls this model, and what the request needs besides, if the catalog knows it. */
+  readonly modelID?: string
+  readonly extra?: Json
 }): Promise<{ url: string; headers: Headers; body: string | FormData | Uint8Array<ArrayBuffer> }> {
   const { ctx, account, endpoint, source } = input
   const session = sessionOf(input.headers)
-  const payload = withModel(fitted(input), source.model)
+  const payload = withModel(fitted(input), input.modelID ?? source.model, input.extra)
   const headers = new Headers({
     accept: input.headers.get("accept") ?? "*/*",
     "user-agent": `opencode/${ctx.app.channel}/${ctx.app.version}/${ctx.app.name}`,

@@ -48,6 +48,10 @@ export async function askSource(gateway: Gateway, source: Source, request: Reque
     return { refusal, note, ...more }
   }
 
+  const info = catalog.find(account, source.model)
+  // Another provider may call it something else.
+  const own = info?.providerID === account.provider ? info : undefined
+
   let response: Response
   try {
     const { url, ...init } = await upstreamRequest({
@@ -60,7 +64,9 @@ export async function askSource(gateway: Gateway, source: Source, request: Reque
       payload: request.payload,
       headers: request.headers,
       effort: request.effort,
-      efforts: catalog.find(account, source.model)?.variants.map(variant => variant.id),
+      efforts: info?.variants.map(variant => variant.id),
+      modelID: own?.modelID,
+      extra: own?.body,
     })
     const options: BunFetchRequestInit = {
       ...init,

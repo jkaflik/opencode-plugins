@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   CODEX,
+  config,
   type Credential,
   failure,
   harness,
@@ -242,4 +243,21 @@ describe("what the subscription refuses", () => {
     upstream.reply = () => sse(...events)
     expect(await (await gateway.send("admin", "/v1/responses", only)).text()).toBe(await sse(...events).text())
   })
+})
+
+test("a faster kind of a model goes under the model's own name", async () => {
+  const settings = config()
+  settings.accounts.console = { ...settings.accounts.console, provider: "opencode" }
+  const gateway = await started(settings)
+  const fast = { providerID: "openai", id: "gpt-fast", modelID: "gpt-6.2-sol", body: { service_tier: "priority" } }
+  gateway.catalog.available = [
+    { ...fast, limit: { context: 1000, output: 100 }, capabilities: { tools: true, input: ["text"] }, variants: [{ id: "low" }] },
+  ]
+  await gateway.send("admin", "/v1/responses", ask, { headers })
+  expect(upstream.calls[0].json).toEqual({ ...sent, model: "gpt-6.2-sol", service_tier: "priority" })
+
+  // Nothing says that another provider calls it so, or that it takes the field.
+  upstream.calls = []
+  await gateway.send("family", "/v1/responses", ask, { headers })
+  expect(upstream.calls[0].json).toEqual({ ...ask, model: "gpt-fast" })
 })

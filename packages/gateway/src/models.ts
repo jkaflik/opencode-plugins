@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import type { Account, Client, Config } from "./config"
+import type { Json } from "./json"
 import type { Keys } from "./keys"
 import { providersName } from "./own"
 import { isEffort, nameOf, versionOf, type Effort, type Model, type Settings, type Source } from "./settings"
@@ -8,6 +9,9 @@ import { isEffort, nameOf, versionOf, type Effort, type Model, type Settings, ty
 export interface Info {
   readonly providerID: string
   readonly id: string
+  /** What the provider calls it. "gpt-6.2-sol-fast" is "gpt-6.2-sol" with a faster `service_tier` in `body`. */
+  readonly modelID?: string
+  readonly body?: Json
   readonly name?: string
   readonly type?: string
   readonly status?: string
