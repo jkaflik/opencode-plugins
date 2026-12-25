@@ -9,6 +9,7 @@ Monorepo of OpenCode V2 server plugins managed with Bun workspaces.
 - `packages/loom-bot` — ClickHouse Loom MCP plugin using RFC 8693 workload OIDC token exchange (`opencode-loom-bot`)
 - `packages/openbao` — OpenBao KV v2 tools (`openbao_run`, `openbao_check`) using Kubernetes projected ServiceAccount auth with automatic secret redaction (`opencode-openbao`)
 - `packages/gateway` — Serves models from this instance's own accounts to other OpenCode instances, with separate keys and limits per client (`opencode-gateway`)
+- `packages/push` — Web push notifications for a web app on top of OpenCode, also on an iPhone (`opencode-push`)
 
 ## Usage
 
@@ -27,7 +28,8 @@ Reference package directories directly in `opencode.jsonc`:
     "/path/to/opencode-plugins/packages/slack",
     "/path/to/opencode-plugins/packages/linear-agent",
     "/path/to/opencode-plugins/packages/openbao",
-    "/path/to/opencode-plugins/packages/gateway"
+    "/path/to/opencode-plugins/packages/gateway",
+    "/path/to/opencode-plugins/packages/push"
   ]
 }
 ```
