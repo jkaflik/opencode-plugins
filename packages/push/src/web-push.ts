@@ -21,6 +21,19 @@ export function createVapid(): Vapid {
   return { publicKey: base64url(Buffer.concat([Buffer.of(4), bytes(x!), bytes(y!)])), privateKey: d! }
 }
 
+/** Reads a key pair written as `<public>.<private>`, both base64url. */
+export function readVapid(text: string): Vapid {
+  const [publicKey = "", privateKey = ""] = text.trim().split(".")
+  const pair = createECDH("prime256v1")
+  try {
+    pair.setPrivateKey(bytes(privateKey))
+  } catch {
+    throw new Error("The push key isn't a P-256 key pair")
+  }
+  if (!pair.getPublicKey().equals(bytes(publicKey))) throw new Error("The two parts of the push key don't match")
+  return { publicKey, privateKey }
+}
+
 /** Proves to the push service who sends (RFC 8292). `subject` says where to reach the sender. */
 export function authorization({ publicKey, privateKey }: Vapid, endpoint: string, subject: string, now = Date.now()) {
   const point = bytes(publicKey)

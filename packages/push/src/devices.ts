@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { Notice } from "./attention"
 import { preview } from "./preview"
-import { createVapid, send, type Result, type Subscription, type Vapid } from "./web-push"
+import { createVapid, readVapid, send, type Result, type Subscription, type Vapid } from "./web-push"
 
 /** A browser that wants notifications, as the app registered it. */
 export type Device = Subscription & {
@@ -39,17 +39,26 @@ export function payloadOf(device: Device, notice: Pick<Notice, "sessionID" | "ki
   })
 }
 
-export function openDevices(storage: Storage, subject: string, request?: typeof fetch) {
+export type Options = {
+  subject: string
+  /** The key pair when others send to the same browsers too, as `<public>.<private>`. */
+  key?: string
+  request?: typeof fetch
+}
+
+export function openDevices(storage: Storage, { subject, key, request }: Options) {
   let vapid: Promise<Vapid> | undefined
-  const readVapid = async () => {
+  const loadVapid = async () => {
     const saved = (await storage.get("vapid")) as Vapid | undefined
-    if (saved) return saved
-    const created = createVapid()
-    await storage.set("vapid", created)
-    return created
+    const chosen = key ? readVapid(key) : (saved ?? createVapid())
+    if (saved?.publicKey === chosen.publicKey) return chosen
+    // Browsers registered with another pair would refuse everything sent with this one.
+    if (saved) await Promise.all((await all()).map(device => storage.remove(keyOf(device.endpoint))))
+    await storage.set("vapid", chosen)
+    return chosen
   }
   const keys = () =>
-    (vapid ??= readVapid().catch(error => {
+    (vapid ??= loadVapid().catch(error => {
       vapid = undefined
       throw error
     }))
@@ -73,9 +82,10 @@ export function openDevices(storage: Storage, subject: string, request?: typeof 
 
   return {
     publicKey: async () => (await keys()).publicKey,
-    add: (device: Device) => {
+    add: async (device: Device) => {
       if (new URL(device.endpoint).protocol !== "https:") throw new Error("A push service has an https address")
-      return storage.set(keyOf(device.endpoint), device)
+      await keys()
+      await storage.set(keyOf(device.endpoint), device)
     },
     remove: (endpoint: string) => storage.remove(keyOf(endpoint)),
     async test(endpoint: string): Promise<Result> {

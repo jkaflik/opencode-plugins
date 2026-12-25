@@ -22,10 +22,10 @@ const types = [
 
 function createMember(ctx: Plugin.Context) {
   const env = process.env.PUSH_SUBJECT?.trim()
-  const devices = openDevices(
-    ctx.storage,
-    String(ctx.options.subject ?? (env || "https://github.com/jkaflik/opencode-plugins")),
-  )
+  const devices = openDevices(ctx.storage, {
+    subject: String(ctx.options.subject ?? (env || "https://github.com/jkaflik/opencode-plugins")),
+    key: process.env.PUSH_VAPID_KEY?.trim() || undefined,
+  })
   const controller = new AbortController()
   const { signal } = controller
   let attention: Attention | undefined

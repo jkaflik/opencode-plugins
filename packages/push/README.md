@@ -22,7 +22,10 @@ background is done.
 | `subject` | `PUSH_SUBJECT` | `https://github.com/jkaflik/opencode-plugins` | Address where a push service can reach you, `https:` or `mailto:` |
 
 There is nothing else to configure. The plugin makes its own key pair on first use and keeps it, together with
-the registered browsers, in OpenCode's storage. The instance has to reach the push services over HTTPS:
+the registered browsers, in OpenCode's storage. A browser has one subscription, tied to one key pair, so when
+another service sends to the same browsers, give both the same pair in `PUSH_VAPID_KEY` as
+`<public>.<private>`, both base64url. Browsers registered with another pair are then forgotten, and the app has to
+subscribe them again. The instance has to reach the push services over HTTPS:
 `web.push.apple.com`, `fcm.googleapis.com` and `*.push.services.mozilla.com`.
 
 ## In the app
