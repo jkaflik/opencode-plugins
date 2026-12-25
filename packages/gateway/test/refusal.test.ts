@@ -26,6 +26,13 @@ describe("when the ChatGPT limit renews", () => {
     )
   })
 
+  test("also as a number an app can read", async () => {
+    const at = seconds("2026-12-31T17:40:00Z")
+    const body = { error: { type: "usage_limit_reached", resets_at: at } }
+    const answer = refusalFor("connection", { status: 429, body }, now)!.response()
+    expect(await answer.json()).toMatchObject({ error: { code: "insufficient_quota", resets_at: at } })
+  })
+
   test("from whichever field says it", () => {
     expect(limit({ resets_in_seconds: 3600 })).toEndWith("Odnowi się dziś o 15:00.")
     expect(limit({}, { "retry-after": "7200" })).toEndWith("Odnowi się dziś o 16:00.")

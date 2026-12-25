@@ -17,13 +17,16 @@ export class Refusal extends Error {
     readonly code: string,
     message: string,
     readonly retry = false,
+    /** When a used-up limit renews. An app reads it from the body, to say it in its own words. */
+    readonly resetsAt?: Date,
   ) {
     super(message)
   }
 
   response() {
+    const resets_at = this.resetsAt && Math.floor(this.resetsAt.getTime() / 1000)
     return Response.json(
-      { error: { message: this.message, type: this.type, param: null, code: this.code } },
+      { error: { message: this.message, type: this.type, param: null, code: this.code, resets_at } },
       { status: this.status, headers: this.retry ? {} : { "x-should-retry": "false" } },
     )
   }
@@ -44,7 +47,8 @@ export class Refusal extends Error {
 
 const invalid = (status: number, code: string, message: string) =>
   new Refusal(status, "invalid_request_error", code, message)
-const limit = (message: string) => new Refusal(429, "insufficient_quota", "insufficient_quota", message)
+const limit = (message: string, resetsAt?: Date) =>
+  new Refusal(429, "insufficient_quota", "insufficient_quota", message, false, resetsAt)
 const account = (message: string) => invalid(503, "account_not_ready", message)
 
 export const refusals = {
@@ -141,10 +145,11 @@ export function refusalFor(
   const { body } = failure
   const codes = codesOf(body)
   const has = (known: ReadonlySet<string>) => codes.some(code => known.has(code))
-  const renews = () => renewal(resetOf(body, failure.headers, now), now)
+  const resetsAt = resetOf(body, failure.headers, now)
+  const renews = renewal(resetsAt, now)
 
   if (type === "connection") {
-    if (has(CHATGPT_LIMIT)) return limit(`Wykorzystano limit konta ChatGPT.${renews()}`)
+    if (has(CHATGPT_LIMIT)) return limit(`Wykorzystano limit konta ChatGPT.${renews}`, resetsAt)
     if (codes.includes("usage_not_included")) return limit("Abonament ChatGPT nie obejmuje tego modelu. Wybierz inny.")
     if (failure.status === 401 || has(CHATGPT_SIGN_IN)) return refusals.connectionExpired()
     if (has(CHATGPT_BUSY))
@@ -163,10 +168,11 @@ export function refusalFor(
   if (codes.includes("BudgetLimitError"))
     return limit(
       object(body.metadata).coverage === "models"
-        ? `Wykorzystano limit wydatków na ten model.${renews()} Możesz wybrać inny.`
-        : `Wykorzystano limit wydatków na modele.${renews()}`,
+        ? `Wykorzystano limit wydatków na ten model.${renews} Możesz wybrać inny.`
+        : `Wykorzystano limit wydatków na modele.${renews}`,
+      resetsAt,
     )
-  if (has(KEY_LIMIT)) return limit(`Wykorzystano limit na modele.${renews()}`)
+  if (has(KEY_LIMIT)) return limit(`Wykorzystano limit na modele.${renews}`, resetsAt)
   if (failure.status === 402 || has(KEY_CREDIT))
     return limit("Skończyły się środki na modele. Daj znać administratorowi.")
   if (failure.status === 401) return refusals.keyRejected()
