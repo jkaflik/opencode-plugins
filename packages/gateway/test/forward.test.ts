@@ -226,9 +226,11 @@ describe("images", () => {
     for (const client of ["family", "admin"] as const)
       expect(await (await gateway.send(client, "/v1/images/generations", body)).json()).toEqual(images)
     const { response_format, ...sent } = body
+    // Only the ChatGPT backend needs the shape in words.
+    const words = `${body.prompt} Generate the image with a width of 1254 pixels and a height of 1254 pixels (1:1 aspect ratio).`
     expect(upstream.calls.map(call => [call.url, call.json])).toEqual([
       [`${CONSOLE}/images/generations`, { ...sent, model: "gpt-image-2" }],
-      [`${CODEX}/images/generations`, { ...sent, model: "gpt-image-2" }],
+      [`${CODEX}/images/generations`, { ...sent, prompt: words, model: "gpt-image-2" }],
     ])
   })
 

@@ -137,7 +137,7 @@ const CHATGPT_SIGN_IN = new Set([
   "chatpass_v2_invalid_authorization_context",
 ])
 const CHATGPT_BUSY = new Set(["subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable"])
-const KEY_LIMIT = new Set(["GoUsageLimitError", "FreeUsageLimitError", "FreeLimitGoActiveError"])
+const KEY_LIMIT = new Set(["provider_limit_reached", "GoUsageLimitError", "FreeUsageLimitError", "FreeLimitGoActiveError"])
 const KEY_CREDIT = new Set(["CreditLimitExceeded", "CreditsError", "insufficient_quota", "billing_error"])
 
 /** Whose error codes to expect, and what to call the account. */

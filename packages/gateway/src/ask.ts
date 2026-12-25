@@ -4,10 +4,11 @@ import type { HealthBook } from "./health"
 import { parseObject } from "./json"
 import type { Keys } from "./keys"
 import type { Catalog } from "./models"
+import { askProvider } from "./provider"
 import { errorCode, Refusal, refusalFor, refusals, voiceOf } from "./refusal"
 import { openingOf } from "./relay"
 import { nameOf, type Effort, type Source } from "./settings"
-import { upstreamRequest, type Endpoint, type Payload } from "./upstream"
+import { fitted, upstreamRequest, type Endpoint, type Payload } from "./upstream"
 
 export interface Gateway {
   readonly ctx: Pick<Plugin.Context, "app" | "integration">
@@ -48,37 +49,44 @@ export async function askSource(gateway: Gateway, source: Source, request: Reque
     return { refusal, note, ...more }
   }
 
+  // Nothing happened to it, so there is nothing to remember: it only waits for the admin.
+  if (account.type === "provider" && !account.connected)
+    return { refusal: refusals.notConnected(account.name), note: "disconnected" }
+
   const info = catalog.find(account, source.model)
   // Another provider may call it something else.
   const own = info?.providerID === account.provider ? info : undefined
+  const { endpoint, payload, effort } = request
+  const fitting = { source, endpoint, payload, effort, efforts: info?.variants.map(variant => variant.id) }
 
   let response: Response
   try {
-    const { url, ...init } = await upstreamRequest({
-      ctx: gateway.ctx,
-      keys: gateway.keys,
-      client: request.client.name,
-      source,
-      account,
-      endpoint: request.endpoint,
-      payload: request.payload,
-      headers: request.headers,
-      effort: request.effort,
-      efforts: info?.variants.map(variant => variant.id),
-      modelID: own?.modelID,
-      extra: own?.body,
-    })
-    const options: BunFetchRequestInit = {
-      ...init,
-      method: "POST",
-      // The person leaving ends the request upstream too. OpenCode has its own limits on how long it waits, so Bun's
-      // five minutes stay off.
-      signal,
-      timeout: false,
-      // Following a redirect would carry the key somewhere else.
-      redirect: "error",
+    if (account.type === "provider") {
+      if (!own || !catalog.own.includes(own)) throw refusals.unknownModel()
+      response = await askProvider(gateway.ctx, catalog, account, own, fitted({ ...fitting, account }), request.headers, signal)
+    } else {
+      const { url, ...init } = await upstreamRequest({
+        ...fitting,
+        account,
+        ctx: gateway.ctx,
+        keys: gateway.keys,
+        client: request.client.name,
+        headers: request.headers,
+        modelID: own?.modelID,
+        extra: own?.body,
+      })
+      const options: BunFetchRequestInit = {
+        ...init,
+        method: "POST",
+        // The person leaving ends the request upstream too. OpenCode has its own limits on how long it waits, so Bun's
+        // five minutes stay off.
+        signal,
+        timeout: false,
+        // Following a redirect would carry the key somewhere else.
+        redirect: "error",
+      }
+      response = await fetch(url, options)
     }
-    response = await fetch(url, options)
   } catch (error) {
     signal.throwIfAborted()
     if (error instanceof Refusal) return failed(error, error.code)

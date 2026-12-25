@@ -2,8 +2,8 @@
  * The gateway between two real OpenCode servers, offline: `bun test/e2e.ts` with `opencode` installed.
  *
  * One server runs the plugin and holds a made-up ChatGPT sign-in. The other is a family member's: it finds the models
- * through discovery and talks to them. A small server here plays Console and ChatGPT. Both OpenCode servers get their
- * own home directory, so nobody's real sessions or sign-ins are touched.
+ * through discovery and talks to them. A small server here plays Console, ChatGPT and Anthropic. Both OpenCode servers
+ * get their own home directory, so nobody's real sessions or sign-ins are touched.
  */
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
@@ -19,6 +19,7 @@ const NOTE = "Hasło dnia: borsuk"
 const KEYS = { test: "gateway-key-test", admin: "gateway-key-admin" }
 const CONSOLE_KEY = "console-key-test"
 const ACCESS = "fake-chatgpt-access"
+const CLAUDE_KEY = "claude-key-test"
 
 type Json = Record<string, any>
 const calls: { path: string; headers: Headers; json: Json }[] = []
@@ -56,6 +57,30 @@ function say(text: string) {
   ])
 }
 
+/** Anthropic: thinks, asks to read the note, then says what it holds. */
+function claude(json: Json) {
+  const read = json.tools?.find((tool: Json) => tool.name === "read")
+  const found = JSON.stringify(json.messages).includes("borsuk")
+  const block = (index: number, content_block: Json, ...deltas: Json[]) => [
+    { type: "content_block_start", index, content_block },
+    ...deltas.map(delta => ({ type: "content_block_delta", index, delta })),
+    { type: "content_block_stop", index },
+  ]
+  const [name] = Object.keys(read?.input_schema.properties ?? {}).filter(key => /path/i.test(key))
+  const args = JSON.stringify({ [name]: join(root, "test", "workspace", "note.txt") })
+  const thought = { type: "thinking", thinking: "", signature: "" }
+  const asks = Boolean(read) && !found
+  return sse([
+    { type: "message_start", message: { id: "msg_c", usage: { input_tokens: 40, cache_read_input_tokens: 60, output_tokens: 0 } } },
+    ...block(0, thought, { type: "thinking_delta", thinking: "Zajrzę do pliku." }, { type: "signature_delta", signature: "podpis" }),
+    ...(asks
+      ? block(1, { type: "tool_use", id: "toolu_1", name: "read", input: {} }, { type: "input_json_delta", partial_json: args })
+      : block(1, { type: "text", text: "" }, { type: "text_delta", text: "Hasło to " }, { type: "text_delta", text: "borsuk." })),
+    { type: "message_delta", delta: { stop_reason: asks ? "tool_use" : "end_turn" }, usage: { output_tokens: 7 } },
+    { type: "message_stop" },
+  ])
+}
+
 /** Console and ChatGPT: asks to read the note, then says what it holds. Some model names answer with a refusal. */
 const upstream = Bun.serve({
   hostname: "127.0.0.1",
@@ -65,7 +90,9 @@ const upstream = Bun.serve({
     const json: Json = JSON.parse(
       (request.headers.get("content-encoding") === "zstd" ? zstdDecompressSync(bytes) : bytes).toString(),
     )
-    calls.push({ path: new URL(request.url).pathname, headers: request.headers, json })
+    const path = new URL(request.url).pathname
+    calls.push({ path, headers: request.headers, json })
+    if (path.startsWith("/anthropic/")) return claude(json)
     const reset = Math.floor(Date.now() / 1000) + 3600
     if (json.model === "over-budget")
       return Response.json(
@@ -160,12 +187,38 @@ const step = (text: string) => console.log(`✓ ${text}`)
 const servers: Awaited<ReturnType<typeof opencode>>[] = []
 
 try {
+  // What models.dev would say about a provider that nobody has connected yet.
+  const anthropicProvider = {
+    info: {
+      id: "anthropic",
+      name: "Anthropic",
+      activation: "auto",
+      package: "@opencode/ai/providers/anthropic",
+      settings: { baseURL: `${upstream.url}anthropic/v1` },
+    },
+    models: [
+      {
+        id: "claude-test",
+        modelID: "claude-test",
+        providerID: "anthropic",
+        name: "Claude Test",
+        capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+        limit: { context: 200_000, output: 16_000 },
+        variants: [{ id: "high", settings: { thinking: { type: "enabled", budgetTokens: 4000 } } }],
+        time: { released: 0 },
+        cost: [],
+        status: "active",
+        enabled: true,
+      },
+    ],
+  }
   // ChatGPT's address can't be configured, so a small plugin in the same process points it here.
   const redirect = join(root, "redirect")
   await mkdir(redirect, { recursive: true })
   await writeFile(
     join(redirect, "index.ts"),
-    `export default { id: "redirect", setup() {
+    `export default { id: "redirect", async setup(ctx) {
+      await ctx.provider.transform(editor => editor.add(${JSON.stringify(anthropicProvider)}))
       const real = globalThis.fetch
       if (real.redirected) return
       globalThis.fetch = Object.assign((input, init) => real(typeof input === "string"
@@ -189,11 +242,13 @@ try {
       test: { keyHash: keyHash(KEYS.test), accounts: ["console"] },
       admin: { keyHash: keyHash(KEYS.admin), accounts: ["chatgpt"] },
     },
+    connectedProviders: { except: [] },
     models: [
       { id: "szybki", name: "Szybki", sources: ["chatgpt/gpt-5.5", "console/gpt-5.5"] },
       { id: "budzet", sources: ["console/over-budget"] },
       { id: "limit", sources: ["chatgpt/over-limit"] },
       { id: "limit2", sources: ["chatgpt/over-limit-in-stream"] },
+      { id: "claude", name: "Claude", effort: "high", sources: ["anthropic/claude-test"] },
       { id: "obrazki", name: "Obrazki", type: "image", sources: ["chatgpt/gpt-image-2", "console/gpt-image-2"] },
     ],
   }
@@ -250,8 +305,8 @@ try {
     return ids.some(model => model.providerID === "admin") && ids.some(model => model.id === "budzet") && ids
   })
   const ids = (providerID: string) => models.filter(model => model.providerID === providerID).map(model => model.id).sort()
-  assert.deepEqual(ids("home").filter(id => id !== "obrazki"), ["budzet", "szybki"])
-  assert.deepEqual(ids("admin"), ["limit", "limit2", "szybki"])
+  assert.deepEqual(ids("home").filter(id => id !== "obrazki"), ["budzet", "claude", "szybki"])
+  assert.deepEqual(ids("admin"), ["claude", "limit", "limit2", "szybki"])
   const fast = models.find(model => model.providerID === "home" && model.id === "szybki")!
   assert.equal(fast.name, "Szybki")
   assert.ok(fast.capabilities.input.includes("image"), "the model takes images")
@@ -295,6 +350,32 @@ try {
     assert.equal(call.json.max_output_tokens, undefined)
   }
   step("the same one goes through the ChatGPT sign-in that OpenCode keeps, for a client that may use it")
+
+  const overview = async () => {
+    const { data, output } = await admin.api("/rpc/gateway/overview", { input: {} })
+    return (output ?? data?.output ?? data) as Json
+  }
+  const anthropic = async () => (await overview()).accounts.find((account: Json) => account.id === "anthropic")
+  assert.equal((await anthropic()).ready, false, "nobody has connected it yet")
+  assert.match((await ask("home", "claude", "Cześć")).text, /Konto Anthropic nie jest połączone\. Daj znać administratorowi\./)
+
+  await admin.api("/credential", {
+    integrationID: "anthropic",
+    label: "Fake",
+    value: { type: "key", key: CLAUDE_KEY },
+    activate: true,
+  })
+  await until("the connected provider is an account", async () => (await anthropic()).ready)
+  const thinking = await ask("home", "claude", "Co jest w note.txt?", [image])
+  assert.match(thinking.text, /Hasło to borsuk\./)
+  assert.match(thinking.text, /Zajrzę do pliku\./)
+  const [asked, answered] = thinking.sent.filter(call => call.json.tools?.length)
+  assert.equal(asked.path, "/anthropic/v1/messages")
+  assert.equal(asked.headers.get("x-api-key"), CLAUDE_KEY)
+  assert.equal(asked.json.thinking.budget_tokens, 4000)
+  assert.match(JSON.stringify(asked.json.messages), /"type":"image","source":{"type":"base64"/)
+  assert.match(JSON.stringify(answered.json.messages), /"thinking":"Zajrzę do pliku\.","signature":"podpis".*"tool_use_id":"toolu_1".*borsuk/)
+  step("a provider that isn't on the list works for the family as soon as the admin connects it, with its signed thoughts")
 
   for (const [providerID, id, message] of [
     ["home", "budzet", /Wykorzystano limit wydatków na modele\. Spróbuj ponownie później\./],
@@ -343,7 +424,7 @@ try {
   step("a removed client is refused at once")
 
   const log = await admin.log()
-  for (const secret of [KEYS.test, KEYS.admin, CONSOLE_KEY, ACCESS, "borsuk", "note.txt"])
+  for (const secret of [KEYS.test, KEYS.admin, CONSOLE_KEY, ACCESS, CLAUDE_KEY, "borsuk", "note.txt"])
     assert.ok(!log.includes(secret), `the log holds ${secret}`)
   await writeFile(join(root, "gateway.log"), log.split("\n").filter(line => line.includes("[gateway]")).join("\n"))
   console.log(await readFile(join(root, "gateway.log"), "utf8"))

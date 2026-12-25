@@ -17,6 +17,7 @@ export const SECRETS = {
   opencode: "access-token-of-opencode",
   signing: "secret-that-signs-keys",
   sharedConsole: "console-key-for-everyone",
+  provider: "key-of-a-connected-provider",
   text: "a-private-sentence",
 }
 
@@ -184,7 +185,7 @@ export async function start(settings = config()) {
     /** What the free models answer. */
     free: async (): Promise<unknown> => ({ text: "działa" }),
   }
-  const catalog = { available: [] as object[], all: [] as object[] }
+  const catalog = { available: [] as object[], all: [] as object[], providers: [] as object[] }
   const ctx = {
     app: { name: "cli", channel: "test", version: "1.2.3" },
     location: { directory },
@@ -205,7 +206,8 @@ export async function start(settings = config()) {
       list: async () => ({ location: { directory }, data: catalog.available }),
       transform: async (read: (editor: object) => void) => {
         const models = new Map(catalog.all.map(model => [(model as { id: string }).id, model]))
-        read({ provider: { list: () => [{ provider: { id: "openai" }, models }] } })
+        const others = catalog.providers.map(provider => ({ provider, models: new Map() }))
+        read({ provider: { list: () => [{ provider: { id: "openai" }, models }, ...others] } })
       },
     },
   }
@@ -226,7 +228,7 @@ export async function start(settings = config()) {
       headers,
     })
   }
-  return { directory, url, port, ctx, openai, opencode, catalog, setup, send, writeConfig, writeKey, keysDirectory, stateDirectory, configFile, rpc }
+  return { directory, url, port, ctx, openai, opencode, signIns, catalog, setup, send, writeConfig, writeKey, keysDirectory, stateDirectory, configFile, rpc }
 }
 
 /** The gateway with its plugin already running. */

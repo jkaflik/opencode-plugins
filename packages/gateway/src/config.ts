@@ -12,6 +12,7 @@ interface Provider {
 
 /**
  * Where models come from: a sign-in OpenCode keeps, or an OpenAI-compatible API with a key per client or one for all.
+ * A `provider` isn't in the config: it is any other one the admin connected in OpenCode.
  * One OpenCode sign-in opens both its paid models and Go, each at its own address.
  * `direct` models need no account. Their provider lets them be used only from OpenCode itself, so the gateway never
  * asks them: it only says which ones an instance should offer.
@@ -22,6 +23,7 @@ export type Account = Provider &
     | { readonly type: "connection"; readonly integration: "opencode"; readonly baseURL: string }
     | { readonly type: "key"; readonly baseURL: string; readonly shared: boolean; readonly key: string }
     | { readonly type: "direct" }
+    | { readonly type: "provider"; readonly connected: boolean }
   )
 
 export interface Client {
@@ -43,6 +45,8 @@ export interface Config {
   readonly accounts: ReadonlyMap<string, Account>
   readonly clients: readonly ListedClient[]
   readonly signedClients?: SignedClients
+  /** Everyone may use whatever the admin connects in OpenCode, except these providers. */
+  readonly connectedProviders?: { readonly except: ReadonlySet<string> }
   /** What counts until the admin sets something else in the app. */
   readonly settings: Settings
 }
@@ -64,6 +68,13 @@ function strings(value: unknown, path: string) {
   if (!Array.isArray(value) || value.length === 0 || !value.every(item => typeof item === "string"))
     throw new Error(`${path} must be a list of names`)
   return value as string[]
+}
+
+function exceptions(value: unknown, path: string) {
+  const { except = [] } = record(value, path)
+  if (!Array.isArray(except) || !except.every(name => typeof name === "string"))
+    throw new Error(`${path}.except must be a list of names`)
+  return new Set<string>(except)
 }
 
 function parseAccount(id: string, value: unknown, path: string): Account {
@@ -127,10 +138,11 @@ export function parseConfig(text: string): Config {
 
   let signedClients: SignedClients | undefined
   if (root.signedClients !== undefined) {
-    const { accounts: allowed, except = [] } = record(root.signedClients, "signedClients")
-    if (!Array.isArray(except) || !except.every(name => typeof name === "string"))
-      throw new Error("signedClients.except must be a list of names")
-    signedClients = { accounts: accountSet(allowed, "signedClients.accounts"), except: new Set(except) }
+    const { accounts: allowed } = record(root.signedClients, "signedClients")
+    signedClients = {
+      accounts: accountSet(allowed, "signedClients.accounts"),
+      except: exceptions(root.signedClients, "signedClients"),
+    }
     // Nobody checks the names of these clients for clashes, so they get no key files of their own.
     for (const account of signedClients.accounts) {
       const found = accounts.get(account)!
@@ -150,7 +162,12 @@ export function parseConfig(text: string): Config {
     }
   }
 
-  return { accounts, clients, signedClients, settings: parseSettings(root, accounts) }
+  const connectedProviders =
+    root.connectedProviders === undefined
+      ? undefined
+      : { except: exceptions(root.connectedProviders, "connectedProviders") }
+  const sources = { accounts, connectedProviders }
+  return { ...sources, clients, signedClients, settings: parseSettings(root, sources) }
 }
 
 /** The instance the gateway runs in. It may use every account. */

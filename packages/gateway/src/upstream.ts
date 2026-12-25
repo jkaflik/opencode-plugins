@@ -8,6 +8,7 @@ import type { Json } from "./json"
 import type { Keys } from "./keys"
 import { refusals } from "./refusal"
 import type { Effort, Source } from "./settings"
+import { withShape } from "./shape"
 
 export type Endpoint = "responses" | "chat/completions" | "images/generations" | "images/edits"
 export type Payload = Json | FormData
@@ -22,7 +23,7 @@ const NO_RESPONSE_FORMAT = /gpt-image|chatgpt-image/
 const SESSION_ID = /^[\w.:-]{1,128}$/
 
 /** The conversation a request belongs to. Both upstreams keep their prompt cache by it. */
-function sessionOf(headers: Headers) {
+export function sessionOf(headers: Headers) {
   const valid = (name: string) => {
     const value = headers.get(name)
     return value && SESSION_ID.test(value) ? value : undefined
@@ -93,10 +94,22 @@ function withModel(payload: Payload, model: string, extra?: Json): Payload {
   return form
 }
 
-/** OpenAI refuses thoughts that others left in plain text. */
-const readsThoughts = (account: Account, model: string) => account.provider !== "openai" && !/^gpt/.test(model)
+/** OpenAI refuses thoughts that others left in plain text, and most providers want each one signed. */
+const readsThoughts = (account: Account, model: string) =>
+  account.type !== "provider" && account.provider !== "openai" && !/^gpt/.test(model)
 
-function fitted({ payload, endpoint, source, account, effort, efforts }: Parameters<typeof upstreamRequest>[0]): Payload {
+interface Fitting {
+  readonly source: Source
+  readonly account: Account
+  readonly endpoint: Endpoint
+  readonly payload: Payload
+  /** How long to think unless the request says, and what the source supports if the catalog knows it. */
+  readonly effort?: Effort
+  readonly efforts?: readonly string[]
+}
+
+/** The request as this source can read it. */
+export function fitted({ payload, endpoint, source, account, effort, efforts }: Fitting): Payload {
   if (payload instanceof FormData || endpoint.startsWith("images/")) return payload
   const next = withEffort(payload, endpoint === "chat/completions", effort, efforts)
   if (endpoint !== "responses" || !Array.isArray(next.input)) return next
@@ -104,22 +117,18 @@ function fitted({ payload, endpoint, source, account, effort, efforts }: Paramet
 }
 
 /** The request for one source, in the format it came in. Throws the refusal to show when the account isn't ready. */
-export async function upstreamRequest(input: {
-  readonly ctx: Pick<Plugin.Context, "app" | "integration">
-  readonly keys: Keys
-  readonly client: string
-  readonly source: Source
-  readonly account: Exclude<Account, { type: "direct" }>
-  readonly endpoint: Endpoint
-  readonly payload: Payload
-  readonly headers: Headers
-  /** How long to think unless the request says, and what the source supports if the catalog knows it. */
-  readonly effort?: Effort
-  readonly efforts?: readonly string[]
-  /** What the provider calls this model, and what the request needs besides, if the catalog knows it. */
-  readonly modelID?: string
-  readonly extra?: Json
-}): Promise<{ url: string; headers: Headers; body: string | FormData | Uint8Array<ArrayBuffer> }> {
+export async function upstreamRequest(
+  input: Fitting & {
+    readonly ctx: Pick<Plugin.Context, "app" | "integration">
+    readonly keys: Keys
+    readonly client: string
+    readonly account: Exclude<Account, { type: "direct" | "provider" }>
+    readonly headers: Headers
+    /** What the provider calls this model, and what the request needs besides, if the catalog knows it. */
+    readonly modelID?: string
+    readonly extra?: Json
+  },
+): Promise<{ url: string; headers: Headers; body: string | FormData | Uint8Array<ArrayBuffer> }> {
   const { ctx, account, endpoint, source } = input
   const session = sessionOf(input.headers)
   const payload = withModel(fitted(input), input.modelID ?? source.model, input.extra)
@@ -157,7 +166,11 @@ export async function upstreamRequest(input: {
     headers.set("x-client-request-id", session.thread)
   }
   const url = `${codex ? CODEX : OPENAI}/${endpoint}`
-  if (payload instanceof FormData) return { url, headers, body: codex ? json(await formToJson(payload)) : payload }
+  if (codex && endpoint.startsWith("images/")) {
+    const body = payload instanceof FormData ? await formToJson(payload) : payload
+    return { url, headers, body: json({ ...body, prompt: withShape(body.prompt, (body as Json).size) }) }
+  }
+  if (payload instanceof FormData) return { url, headers, body: payload }
   if (endpoint !== "responses") return { url, headers, body: json(payload) }
 
   // ChatGPT accounts store nothing, refuse an output limit, and take a body over about 1 MiB only compressed.

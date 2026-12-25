@@ -1,5 +1,6 @@
 import { askSource, mayMoveOn, tellingOf, type Gateway as Asking, type Outcome } from "./ask"
 import { findClient, type Account, type Client, type Config, type ConfigFile } from "./config"
+import { withConnected } from "./connected"
 import { attachments, sealOf } from "./fit"
 import { object, type Json } from "./json"
 import { allowedSources, homeOf, isReady, listModels, type OpenCatalog } from "./models"
@@ -67,25 +68,31 @@ export interface Gateway extends Asking {
   readonly openCatalog: OpenCatalog
 }
 
+/** The settings, the catalog, and the config with the accounts that come from them. */
+export async function openHome(gateway: Gateway, listed: Config) {
+  const [settings, catalog] = await Promise.all([gateway.settings.read(listed), gateway.openCatalog()])
+  return { config: withConnected(listed, settings, catalog), settings, catalog }
+}
+
 export function createHandler(gateway: Gateway) {
-  async function forward(request: Request, endpoint: Endpoint, config: Config, client: Client, log: LogLine) {
+  async function forward(request: Request, endpoint: Endpoint, listed: Config, client: Client, log: LogLine) {
     const payload = await readPayload(request).catch(error => {
       throw error instanceof Refusal ? error : refusals.invalidBody()
     })
     const name = payload instanceof FormData ? payload.get("model") : payload.model
-    const settings = await gateway.settings.read(config)
+    const { config, settings, catalog } = await openHome(gateway, listed)
     const model = settings.models.find(({ id }) => id === name)
     log.set({ model: model?.id ?? JSON.stringify(String(name).slice(0, 80)) })
     // Only names from the settings count. A provider's own model ID or an "account/model" gets the same answer as a typo.
     if (!model || (model.type === "image") !== endpoint.startsWith("images/")) throw refusals.unknownModel()
-    const allowed = allowedSources(model, client).filter(source => {
+    const allowed = allowedSources(config, model, client).filter(source => {
       const account = config.accounts.get(source.account)!
-      // ChatGPT sign-ins only speak the Responses API.
-      return account.type !== "direct" && (voiceOf(account) !== "chatgpt" || endpoint !== "chat/completions")
+      // ChatGPT sign-ins only speak the Responses API, and others are translated only from it.
+      const speaksChat = voiceOf(account) !== "chatgpt" && account.type !== "provider"
+      return account.type !== "direct" && (speaksChat || endpoint !== "chat/completions")
     })
     if (allowed.length === 0) throw refusals.unknownModel()
 
-    const catalog = await gateway.openCatalog()
     const attached = payload instanceof FormData || model.type === "image" ? new Set<string>() : attachments(payload)
     const able = allowed.filter(source => {
       const info = catalog.find(config.accounts.get(source.account)!, source.model)
@@ -143,17 +150,17 @@ export function createHandler(gateway: Gateway) {
 
   return async (request: Request, server?: Pick<Bun.Server<unknown>, "timeout">) => {
     const { pathname } = new URL(request.url)
-    const config = await gateway.config.read()
-    if (pathname === "/healthz") return new Response(config ? "ok" : "no valid config", { status: config ? 200 : 503 })
+    const listed = await gateway.config.read()
+    if (pathname === "/healthz") return new Response(listed ? "ok" : "no valid config", { status: listed ? 200 : 503 })
 
     const log = new LogLine()
     try {
-      if (!config) throw refusals.noConfig()
-      const client = await findClient(config, gateway.keys, request.headers.get("authorization"))
+      if (!listed) throw refusals.noConfig()
+      const client = await findClient(listed, gateway.keys, request.headers.get("authorization"))
       if (!client) throw refusals.unknownKey()
       log.set({ client: client.name })
       if (request.method === "GET" && (pathname === "/v1/models" || pathname === "/v1/home")) {
-        const [settings, catalog] = await Promise.all([gateway.settings.read(config), gateway.openCatalog()])
+        const { config, settings, catalog } = await openHome(gateway, listed)
         if (pathname === "/v1/models") {
           log.set({ endpoint: "models" })
           return log.answer(Response.json(listModels(config, settings, client, catalog)))
@@ -167,7 +174,7 @@ export function createHandler(gateway: Gateway) {
       log.set({ endpoint })
       // A model may think for minutes before its first word.
       server?.timeout(request, 0)
-      return await forward(request, endpoint, config, client, log)
+      return await forward(request, endpoint, listed, client, log)
     } catch (error) {
       if (request.signal.aborted) {
         log.set({ closed: "client" })

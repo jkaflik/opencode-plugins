@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
-import type { Account, Config } from "./config"
+import type { Config } from "./config"
 import { object } from "./json"
 
 /** From the shortest thinking to the longest. */
@@ -56,13 +56,16 @@ function idFor(name: string, taken: ReadonlySet<string>) {
   return id
 }
 
-function parseSources(value: unknown, path: string, accounts: ReadonlyMap<string, Account>, forgiving: boolean) {
+type Accounts = Pick<Config, "accounts" | "connectedProviders">
+
+function parseSources(value: unknown, path: string, { accounts, connectedProviders }: Accounts, forgiving: boolean) {
   if (!Array.isArray(value)) throw new Error(`${path} must be a list`)
   const sources = value.flatMap((item): Source[] => {
     const slash = typeof item === "string" ? item.indexOf("/") : -1
     if (slash < 1 || slash === item.length - 1) throw new Error(`${path} must look like "account/model"`)
     const source = { account: item.slice(0, slash), model: item.slice(slash + 1) }
-    if (accounts.has(source.account)) return [source]
+    // A connected provider may be away for a while, and nobody can tell it from a typo then.
+    if (accounts.has(source.account) || connectedProviders) return [source]
     if (forgiving) return []
     throw new Error(`${path} names an unknown account: ${source.account}`)
   })
@@ -79,7 +82,7 @@ function parseSources(value: unknown, path: string, accounts: ReadonlyMap<string
  */
 export function parseSettings(
   value: unknown,
-  accounts: ReadonlyMap<string, Account>,
+  accounts: Accounts,
   { forgiving = false } = {},
 ): Settings {
   const root = object(value)
@@ -134,7 +137,7 @@ export class SettingsFile {
     })
     if (text === undefined) return config.settings
     try {
-      return parseSettings(JSON.parse(text), config.accounts, { forgiving: true })
+      return parseSettings(JSON.parse(text), config, { forgiving: true })
     } catch (error) {
       console.error(`[gateway] saved settings ignored: ${error instanceof Error ? error.message : error}`)
       return config.settings
@@ -146,7 +149,7 @@ export class SettingsFile {
     const work = this.last.then(async () => {
       const current = await this.read(config)
       if (versionOf(current) !== version) throw new Changed("Somebody saved other settings in the meantime")
-      const next = parseSettings(value, config.accounts)
+      const next = parseSettings(value, config)
       // Instances draw with the model of this ID, which is in their own config.
       if (imagesOf(next) !== imagesOf(current)) throw new Error("Image models can't be added or removed")
       await mkdir(dirname(this.path), { recursive: true })

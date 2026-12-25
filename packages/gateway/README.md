@@ -6,12 +6,13 @@ Server plugin that lets other OpenCode instances use models through this one's a
 client's OpenCode → gateway key → plugin in the admin's OpenCode process
                                     ├─ chatgpt: the ChatGPT sign-in OpenCode keeps
                                     ├─ go: the OpenCode sign-in it keeps
-                                    └─ console: a Console key, one for all or one for each client
+                                    ├─ console: a Console key, one for all or one for each client
+                                    └─ any other provider connected in that OpenCode, if the config says so
 ```
 
 ## Rules it keeps
 
-- **Only listed accounts.** A client reaches a model only through the accounts it may use. A client without `chatgpt` there never uses the ChatGPT subscription.
+- **Only allowed accounts.** A client reaches a model only through the accounts it may use. A client without `chatgpt` there never uses the ChatGPT subscription. With `connectedProviders`, everyone may also use the other providers the admin connected.
 - **No borrowed keys.** A `key` account has one key per client, or one for everybody if it says `shared`. Without it the account isn't used.
 - **Only names from the settings.** A provider's own model ID, or a name such as `chatgpt/gpt-6-luna`, gets the same answer as a typo.
 - **The next source stands in** when one doesn't respond, isn't signed in or doesn't have the model. After a used-up limit or budget it does so only with `pastLimit`, because the next one may cost money. Once a part of the answer is out, nothing takes over.
@@ -85,6 +86,29 @@ The gateway speaks plain HTTP. Keep its port on a private network and let in onl
 - **`default`**: the model of a new conversation.
 
 `default` and `models` count until the admin saves others in the app. The config and the key files are read again when they change, without a restart. A config with a mistake is reported in the log, and the last good one stays.
+
+## Every provider the admin connects
+
+```json
+"connectedProviders": { "except": ["groq"] }
+```
+
+With this field, each provider connected in this OpenCode is an account for **everyone**, listed and signed clients alike. Its ID is the provider's ID, so a source looks like `anthropic/claude-opus-5-6` or `openrouter/mistralai/mistral-large-4`. It comes when the admin connects it and leaves when they disconnect it, with no change here. `except` leaves out single providers, and `{}` leaves out none. Without the field, only `accounts` count.
+
+A provider that is away for a while keeps its place in the settings. Until it is back, the next source stands in.
+
+These accounts are asked through `@opencode/ai`, with the settings, headers and thinking times from OpenCode's catalog. The gateway translates the Responses API into the words of the provider and back: pictures and PDFs, tools, thoughts with their signatures, usage and errors. Image models work too. `/v1/chat/completions` doesn't use these accounts.
+
+Most providers work, among them Anthropic, Google (a Gemini key), OpenRouter, Vercel AI Gateway, Mistral, xAI, Groq, DeepSeek, and any OpenAI-compatible server. These don't, so they aren't offered:
+
+| Provider                                                                    | Why                                                                                                              |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| GitHub Copilot, Google AI plans, Bifrost, Kong, Portkey, Snowflake Cortex   | OpenCode finishes each of their requests inside a session, where a plugin can't reach                            |
+| Amazon Bedrock, Google Vertex AI                                            | They sign in with a cloud profile of the machine                                                                 |
+| Claude Agent                                                                | Left out on purpose. It runs a program on this machine and has no API to call                                    |
+| GitLab, SAP AI Core, watsonx and others with a package of the AI SDK        | They don't use `@opencode/ai`                                                                                    |
+| Azure with the Azure CLI sign-in                                            | The sign-in belongs to a program on the machine. Azure with a key works                                          |
+| ChatGPT and OpenCode                                                        | They have account types of their own, `connection` and `key`                                                     |
 
 ## For the admin's app
 
@@ -175,4 +199,4 @@ bun test
 bun test/e2e.ts
 ```
 
-The Bun tests run the gateway against a fake Console and a fake ChatGPT. `test/e2e.ts` needs `opencode` in `PATH`. It starts two real OpenCode servers with home directories of their own, one with the plugin and one as a client, and talks through them: discovery, a conversation with an image and a tool call, used-up limits, image generation, a plugin reload and a revoked client.
+The Bun tests run the gateway against a fake Console, a fake ChatGPT and other fake providers. `test/e2e.ts` needs `opencode` in `PATH`. It starts two real OpenCode servers with home directories of their own, one with the plugin and one as a client, and talks through them: discovery, a conversation with an image and a tool call, a provider that the admin connects meanwhile, used-up limits, image generation, a plugin reload and a revoked client.

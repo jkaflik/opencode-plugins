@@ -1,31 +1,52 @@
 import type { Plugin } from "@opencode/plugin"
 import type { Account, Client, Config } from "./config"
+import { isCallable } from "./connected"
 import type { Json } from "./json"
 import type { Keys } from "./keys"
 import { providersName } from "./own"
 import { isEffort, nameOf, versionOf, type Effort, type Model, type Settings, type Source } from "./settings"
 
+/** What a model or one of its thinking times adds to a request. */
+interface Overlay {
+  readonly settings?: Json
+  readonly headers?: Readonly<Record<string, string>>
+  readonly body?: Json
+}
+
 /** What the gateway needs from a catalog entry. */
-export interface Info {
+export interface Info extends Overlay {
   readonly providerID: string
   readonly id: string
   /** What the provider calls it. "gpt-6.2-sol-fast" is "gpt-6.2-sol" with a faster `service_tier` in `body`. */
   readonly modelID?: string
-  readonly body?: Json
+  /** Whose model it is, when a shop sells it under its own ID. */
+  readonly canonical?: string
+  /** The part of `@opencode/ai` that speaks to it. */
+  readonly package?: string
+  readonly compatibility?: Json
   readonly name?: string
   readonly type?: string
   readonly status?: string
   readonly limit: { readonly context: number; readonly input?: number; readonly output: number }
-  readonly capabilities: { readonly tools: boolean; readonly input: readonly string[]; readonly output?: readonly string[] }
-  readonly variants: readonly { readonly id: string }[]
+  readonly capabilities: { readonly tools: boolean; readonly input: readonly string[]; readonly temperature?: boolean }
+  readonly variants: readonly ({ readonly id: string } & Overlay)[]
   readonly cost?: readonly { readonly input: number; readonly output: number }[]
+}
+
+interface Provider {
+  readonly name: string
+  readonly integrationID?: string
+  readonly activation?: string
 }
 
 /** What this OpenCode knows about models: the ones it offers itself, then the rest of its catalog. */
 export async function watchCatalog(ctx: Pick<Plugin.Context, "model">) {
   let all: readonly Info[] = []
+  let providers: ReadonlyMap<string, Provider> = new Map()
   await ctx.model.transform(editor => {
-    all = editor.provider.list().flatMap(record => Array.from(record.models.values()))
+    const records = editor.provider.list()
+    all = records.flatMap(record => Array.from(record.models.values()))
+    providers = new Map(records.map(({ provider }) => [provider.id, provider]))
   })
   return async () => {
     const { data } = await ctx.model.list({ types: ["chat", "image"] })
@@ -34,6 +55,7 @@ export async function watchCatalog(ctx: Pick<Plugin.Context, "model">) {
     return {
       own,
       everything,
+      providers,
       /** The entry of the account's own provider, or else of any that has a model with this ID. */
       find(account: Account, model: string) {
         const matches = everything.filter(info => info.id === model)
@@ -46,9 +68,13 @@ export async function watchCatalog(ctx: Pick<Plugin.Context, "model">) {
 export type OpenCatalog = Awaited<ReturnType<typeof watchCatalog>>
 export type Catalog = Awaited<ReturnType<OpenCatalog>>
 
+/** Whether this client may use an account. What the admin connected in OpenCode is for everyone. */
+const mayUse = (config: Config, client: Client, account: string) =>
+  client.accounts.has(account) || config.accounts.get(account)?.type === "provider"
+
 /** The sources of a model this client may use, in order. */
-export function allowedSources(model: Model, client: Client) {
-  return model.sources.filter(source => client.accounts.has(source.account))
+export function allowedSources(config: Config, model: Model, client: Client) {
+  return model.sources.filter(source => mayUse(config, client, source.account))
 }
 
 const isFree = ({ cost }: Info) => cost !== undefined && cost.length > 0 && cost.every(({ input, output }) => !input && !output)
@@ -65,6 +91,8 @@ function modelsOf(account: Account, { own, everything }: Catalog) {
       return account.integration === "openai"
         ? [...theirs(own).filter(answers), ...theirs(everything).filter(draws)]
         : theirs(own).filter(info => draws(info) || (answers(info) && !isFree(info)))
+    case "provider":
+      return account.connected ? theirs(own).filter(info => isCallable(info) && (draws(info) || answers(info))) : []
     case "direct":
       return theirs(everything).filter(info => answers(info) && isFree(info))
     case "key":
@@ -85,7 +113,7 @@ export interface Offer {
 
 const effortsOf = (info: Info | undefined) => (info?.variants ?? []).map(({ id }) => id).filter(isEffort)
 
-/** Everything that can be a source, with the present ones even if the catalog doesn't know them. */
+/** Everything that can be a source, with the present ones even if the catalog can't tell whether they still are. */
 export function listOffers(config: Config, settings: Settings, catalog: Catalog): Offer[] {
   const offers = new Map<string, Offer>()
   const add = (source: Source, type: "chat" | "image", info: Info | undefined) => {
@@ -105,8 +133,11 @@ export function listOffers(config: Config, settings: Settings, catalog: Catalog)
   for (const [account, details] of config.accounts)
     for (const info of modelsOf(details, catalog)) add({ account, model: info.id }, info.type === "image" ? "image" : "chat", info)
   for (const model of settings.models)
-    for (const source of model.sources)
-      add(source, model.type, catalog.find(config.accounts.get(source.account)!, source.model))
+    for (const source of model.sources) {
+      const account = config.accounts.get(source.account)!
+      // What isn't among the models of a connected provider is gone.
+      if (account.type !== "provider" || !account.connected) add(source, model.type, catalog.find(account, source.model))
+    }
   return Array.from(offers.values())
 }
 
@@ -118,6 +149,7 @@ export async function isReady(
   client: string,
 ) {
   if (account.type === "direct") return true
+  if (account.type === "provider") return account.connected
   if (account.type === "key") return (await keys.read(name, account, client)) !== undefined
   return (await ctx.integration.connection.active(account.integration).catch(() => undefined)) !== undefined
 }
@@ -154,7 +186,7 @@ function abilities(config: Config, sources: readonly Source[], catalog: Catalog)
 /** The client's models, as OpenCode's `discovery: { "format": "openrouter" }` reads them. */
 export function listModels(config: Config, settings: Settings, client: Client, catalog: Catalog) {
   const data = settings.models.flatMap(model => {
-    const sources = allowedSources(model, client).filter(source => config.accounts.get(source.account)!.type !== "direct")
+    const sources = allowedSources(config, model, client).filter(source => config.accounts.get(source.account)!.type !== "direct")
     if (sources.length === 0) return []
     const can = abilities(config, sources, catalog)
     const parameters = can && [...(can.tools ? ["tools"] : []), ...(can.efforts.length > 0 ? ["reasoning"] : [])]
@@ -188,9 +220,9 @@ export async function homeOf(
   ready: (account: string) => Promise<boolean>,
 ) {
   const accounts = new Map<string, boolean>()
-  for (const account of client.accounts) accounts.set(account, await ready(account))
+  for (const account of config.accounts.keys()) accounts.set(account, await ready(account))
   const models = settings.models.flatMap(model => {
-    const sources = allowedSources(model, client).filter(source => accounts.get(source.account))
+    const sources = allowedSources(config, model, client).filter(source => accounts.get(source.account))
     if (sources.length === 0) return []
     const can = abilities(config, sources, catalog)
     return {

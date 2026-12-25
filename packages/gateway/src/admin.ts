@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import { checkSource } from "./ask"
 import type { Client, Config } from "./config"
-import type { Gateway } from "./handler"
+import { openHome, type Gateway } from "./handler"
 import { isPlainKey } from "./keys"
 import { isReady, listOffers } from "./models"
 import { refreshOwn } from "./own"
@@ -36,15 +36,14 @@ export function registerAdmin(ctx: Plugin.Context, gateway: Gateway) {
 
   return ctx.rpc.register(Admin, {
     async overview() {
-      const config = await current()
-      const [settings, catalog] = await Promise.all([gateway.settings.read(config), gateway.openCatalog()])
+      const { config, settings, catalog } = await openHome(gateway, await current())
       const accounts = await Promise.all(
         Array.from(config.accounts, async ([id, account]) => ({
           id,
           name: account.name,
           provider: account.provider,
           kind: account.type,
-          family: config.signedClients?.accounts.has(id) ?? false,
+          family: account.type === "provider" || (config.signedClients?.accounts.has(id) ?? false),
           ready: await isReady(gateway, id, account, "owner"),
           key: account.type === "key" && account.shared ? account.key : undefined,
         })),
@@ -71,10 +70,8 @@ export function registerAdmin(ctx: Plugin.Context, gateway: Gateway) {
     },
 
     async check(input) {
-      const config = await current()
       const { source: name } = input as { source: string }
-      const settings = await gateway.settings.read(config)
-      const catalog = await gateway.openCatalog()
+      const { config, settings, catalog } = await openHome(gateway, await current())
       const offer = listOffers(config, settings, catalog).find(({ source }) => source === name)
       if (offer?.type !== "chat") throw new Error("Only a chat model can be asked for a word")
       const account = config.accounts.get(offer.account)!
