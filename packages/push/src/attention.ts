@@ -33,6 +33,8 @@ type Request = { sessionID: string; seen: boolean; told?: string }
 export function watchAttention({ session, notify, readyDelay = 3_000, waitingDelay = 6_000 }: Options) {
   const running = new Set<string>()
   const answers = new Map<string, string>()
+  /** Conversations that the person asked to summarise, which isn't an answer. */
+  const summarised = new Set<string>()
   const requests = new Map<string, Request>()
   /** The end of each conversation that was last told about. */
   const told = new Map<string, number>()
@@ -100,9 +102,13 @@ export function watchAttention({ session, notify, readyDelay = 3_000, waitingDel
         case "session.execution.started":
           running.add(event.data.sessionID)
           answers.delete(event.data.sessionID)
+          summarised.delete(event.data.sessionID)
           break
         case "session.text.ended":
           answers.set(event.data.sessionID, event.data.text)
+          break
+        case "session.compaction.started":
+          if (event.data.reason === "manual") summarised.add(event.data.sessionID)
           break
         case "session.execution.succeeded":
         case "session.execution.failed": {
@@ -111,6 +117,7 @@ export function watchAttention({ session, notify, readyDelay = 3_000, waitingDel
           const text = answers.get(sessionID)
           running.delete(sessionID)
           answers.delete(sessionID)
+          if (summarised.delete(sessionID) && kind === "ready" && !text) break
           later(readyDelay, () => ended(sessionID, kind, text))
           break
         }
@@ -123,7 +130,7 @@ export function watchAttention({ session, notify, readyDelay = 3_000, waitingDel
           open.delete(event.data.sessionID)
           break
         case "session.deleted":
-          for (const known of [running, answers, told, open]) known.delete(event.data.sessionID)
+          for (const known of [running, answers, summarised, told, open]) known.delete(event.data.sessionID)
           break
         case "permission.asked":
           asked(event.data.id, event.data.sessionID)

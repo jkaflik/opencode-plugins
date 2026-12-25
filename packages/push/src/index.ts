@@ -10,6 +10,7 @@ const types = [
   "session.execution.failed",
   "session.execution.interrupted",
   "session.text.ended",
+  "session.compaction.started",
   "session.viewed",
   "session.deleted",
   "permission.asked",
