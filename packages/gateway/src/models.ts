@@ -70,7 +70,7 @@ export type Catalog = Awaited<ReturnType<OpenCatalog>>
 
 /** Whether this client may use an account. Per-client overrides in settings win over defaults, except for owner. */
 const mayUse = (config: Config, client: Client, account: string, settings?: Settings) => {
-  const override = client.name !== "owner" ? settings?.clients?.[client.name] : undefined
+  const override = client.name !== "owner" ? settings?.clientAccounts?.[client.name] : undefined
   if (override !== undefined) return override.includes(account)
   return client.accounts.has(account) || config.accounts.get(account)?.type === "provider"
 }

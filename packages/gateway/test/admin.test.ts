@@ -255,15 +255,15 @@ describe("per-client account overrides", () => {
     await gateway.rpc.call("setKey", { key: "opencode", value: SECRETS.sharedConsole })
     const before = await gateway.rpc.call("overview")
 
-    // Default signed client ("ela") sees szybki (via go), darmowy, obrazki — NOT prywatny (chatgpt only).
+    // Default signed client ("ola") sees szybki (via go), darmowy, obrazki — NOT prywatny (chatgpt only).
     expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["szybki", "darmowy", "obrazki"])
 
-    // Restrict "ela" to only "free" — szybki and obrazki disappear for ela, owner still sees everything.
+    // Restrict "ola" to only "free" — szybki and obrazki disappear for ola, owner still sees everything.
     const saved1 = await gateway.rpc.call("save", {
       version: before.version,
-      settings: { ...before.settings, clients: { ela: ["free"] } },
+      settings: { ...before.settings, clientAccounts: { ola: ["free"] } },
     })
-    expect(saved1.settings.clients).toEqual({ ela: ["free"] })
+    expect(saved1.settings.clientAccounts).toEqual({ ola: ["free"] })
     expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["darmowy"])
     expect((await gateway.homeFor(await gateway.owner())).models.map((m: any) => m.id)).toEqual([
       "szybki",
@@ -272,14 +272,14 @@ describe("per-client account overrides", () => {
       "obrazki",
     ])
 
-    // Forwarding a restricted model for ela returns 404.
+    // Forwarding a restricted model for ola returns 404.
     const denied = await gateway.send(undefined, "/v1/responses", { model: "szybki", input: "x" }, gateway.as(gateway.signed))
     expect(denied.status).toBe(404)
 
-    // Grant "ela" chatgpt -> prywatny becomes available for ela too.
+    // Grant "ola" chatgpt -> prywatny becomes available for ola too.
     await gateway.rpc.call("save", {
       version: saved1.version,
-      settings: { ...saved1.settings, clients: { ela: ["chatgpt", "go"] } },
+      settings: { ...saved1.settings, clientAccounts: { ola: ["chatgpt", "go"] } },
     })
     expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["szybki", "prywatny"])
   })

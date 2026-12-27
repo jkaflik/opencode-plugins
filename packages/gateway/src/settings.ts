@@ -35,13 +35,15 @@ export interface Settings {
   readonly default?: string
   readonly models: readonly Model[]
   /** Per-client allowed account overrides (e.g. for bots). Unlisted clients use their default config accounts. */
-  readonly clients?: Readonly<Record<string, readonly string[]>>
+  readonly clientAccounts?: Readonly<Record<string, readonly string[]>>
 }
 
 export const settingsToJson = (settings: Settings) => ({
   default: settings.default,
   models: settings.models.map(model => ({ ...model, sources: model.sources.map(nameOf) })),
-  ...(settings.clients && Object.keys(settings.clients).length > 0 ? { clients: settings.clients } : {}),
+  ...(settings.clientAccounts && Object.keys(settings.clientAccounts).length > 0
+    ? { clientAccounts: settings.clientAccounts }
+    : {}),
 })
 
 export type SettingsJson = ReturnType<typeof settingsToJson>
@@ -115,17 +117,17 @@ export function parseSettings(
     return { id, name, type, sources, effort, pastLimit }
   })
   const chosen = root.default
-  const clients = parseClients(root.clients, accounts, forgiving)
+  const clientAccounts = parseClientAccounts(root.clientAccounts, accounts, forgiving)
   if (chosen !== undefined && !models.some(model => model.id === chosen && model.type === "chat")) {
     if (!forgiving) throw new Error("default must be the ID of a chat model")
-    return { models, ...(clients ? { clients } : {}) }
+    return { models, ...(clientAccounts ? { clientAccounts } : {}) }
   }
-  return { default: chosen as string | undefined, models, ...(clients ? { clients } : {}) }
+  return { default: chosen as string | undefined, models, ...(clientAccounts ? { clientAccounts } : {}) }
 }
 
 const CLIENT_NAME = /^[a-z0-9][a-z0-9_-]*$/i
 
-function parseClients(
+function parseClientAccounts(
   value: unknown,
   { accounts, connectedProviders }: Accounts,
   forgiving: boolean,
@@ -135,15 +137,15 @@ function parseClients(
   if (entries.length === 0) return undefined
   const parsed: Record<string, readonly string[]> = {}
   for (const [name, list] of entries) {
-    if (!CLIENT_NAME.test(name)) throw new Error(`clients.${name} may only use letters, digits, "-" and "_"`)
+    if (!CLIENT_NAME.test(name)) throw new Error(`clientAccounts.${name} may only use letters, digits, "-" and "_"`)
     if (!Array.isArray(list) || !list.every(item => typeof item === "string"))
-      throw new Error(`clients.${name} must be a list of account names`)
+      throw new Error(`clientAccounts.${name} must be a list of account names`)
     const allowed: string[] = []
     for (const account of list) {
       if (accounts.has(account) || connectedProviders) {
         if (!allowed.includes(account)) allowed.push(account)
       } else if (!forgiving) {
-        throw new Error(`clients.${name} names an unknown account: ${account}`)
+        throw new Error(`clientAccounts.${name} names an unknown account: ${account}`)
       }
     }
     parsed[name] = allowed
