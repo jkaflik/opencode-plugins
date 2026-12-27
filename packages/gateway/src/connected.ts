@@ -8,29 +8,6 @@ import type { Settings } from "./settings"
 
 // The admin connects a provider in OpenCode, and it becomes an account here without a line in the config.
 
-const PACKAGES = "@opencode/ai/providers/"
-// They sign in with what the machine has: a profile of AWS or Google Cloud.
-const CLOUDS = /^@opencode\/ai\/providers\/(amazon-bedrock|google-vertex)/
-const LEFT_OUT = new Set([
-  // The gateway itself, as a provider of this OpenCode.
-  "home",
-  // They have accounts of their own kinds, which know their sign-ins and which models are free.
-  "openai",
-  "opencode",
-  "opencode-go",
-  // OpenCode finishes each of their requests inside a session, where a plugin can't reach.
-  "github-copilot",
-  "google-ai-plan",
-  "bifrost",
-  "kong",
-  "portkey",
-  "snowflake-cortex",
-])
-
-/** Whether the gateway can ask this model the way OpenCode would. */
-export const isCallable = ({ providerID, package: from }: Info) =>
-  !LEFT_OUT.has(providerID) && from !== undefined && from.startsWith(PACKAGES) && !CLOUDS.test(from)
-
 /** The config with an account for each provider that OpenCode offers and no listed account covers. */
 export function withConnected(config: Config, settings: Settings, catalog: Catalog): Config {
   const except = config.connectedProviders?.except
@@ -42,7 +19,7 @@ export function withConnected(config: Config, settings: Settings, catalog: Catal
     accounts.set(id, { type: "provider", provider: id, name: catalog.providers.get(id)?.name ?? id, connected })
   }
   for (const info of catalog.own)
-    if (isCallable(info) && !covered.has(info.providerID) && !except.has(info.providerID)) add(info.providerID, true)
+    if (info.providerID !== "home" && !covered.has(info.providerID) && !except.has(info.providerID)) add(info.providerID, true)
   // One that is away keeps its place, so what the admin chose from it waits until it is back.
   for (const { sources } of settings.models) for (const { account } of sources) add(account, false)
   return { ...config, accounts }
@@ -92,7 +69,7 @@ async function keyFor(
   })
   if (credential?.type === "key") return { apiKey: credential.key }
   if (credential?.type !== "oauth") throw refusals.notConnected(account.name)
-  return { [info.package!.startsWith(`${PACKAGES}anthropic`) ? "authToken" : "apiKey"]: credential.access }
+  return { [info.package?.startsWith("@opencode/ai/providers/anthropic") ? "authToken" : "apiKey"]: credential.access }
 }
 
 /** Marks for the prompt cache go where a host that isn't the model's maker takes them. */
@@ -134,7 +111,16 @@ export async function modelOf(
   if (typeof settings.baseURL === "string")
     settings.baseURL = settings.baseURL.replace(/\$\{([^}]+)\}/g, (text, name) => process.env[name] ?? text)
   if (settings.apiKey === "") delete settings.apiKey
-  const { model } = (await import(info.package!)) as { model: (id: string, settings: Json) => LanguageModel | ImageModel }
+  if (!info.package) throw refusals.unknownModel()
+  let loaded: { model?: unknown }
+  try {
+    loaded = (await import(info.package)) as { model?: unknown }
+  } catch (error) {
+    console.error(`[gateway] can't load provider package ${info.package}: ${error instanceof Error ? error.message : error}`)
+    throw refusals.unreachable()
+  }
+  if (typeof loaded.model !== "function") throw refusals.unreachable()
+  const model = loaded.model as (id: string, settings: Json) => LanguageModel | ImageModel
   const built = model(info.modelID ?? info.id, {
     ...settings,
     ...(info.canonical ? { provider: info.canonical } : {}),

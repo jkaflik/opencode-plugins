@@ -415,14 +415,12 @@ describe("pictures", () => {
 describe("accounts that come by themselves", () => {
   const ids = (overview: Json) => overview.accounts.map(({ id }: Json) => id)
 
-  test("are there for the whole family, without those the gateway can't call", async () => {
-    const gateway = await connected({ connectedProviders: { except: ["shop"] }, models: [] })
+  test("are there for the whole family, without home, covered accounts, or excepted ones", async () => {
+    const gateway = await connected({ connectedProviders: { except: ["shop", "claude-agent"] }, models: [] })
     gateway.catalog.providers = [{ id: "anthropic", name: "Anthropic" }]
     gateway.catalog.available = [
       ...ALL,
       model("openai", "gpt", "openai"),
-      model("github-copilot", "gpt", "openai/responses"),
-      model("amazon-bedrock", "claude", "amazon-bedrock"),
       { ...CLAUDE, providerID: "claude-agent", package: "aisdk:@opencode/claude-agent" },
       model("home", "szybki", "openai-compatible/responses"),
     ]
@@ -431,6 +429,47 @@ describe("accounts that come by themselves", () => {
     expect(ids(overview)).toEqual(["chatgpt", "console", "anthropic", "google"])
     expect(overview.accounts[2]).toEqual({ id: "anthropic", name: "Anthropic", provider: "anthropic", kind: "provider", family: true, ready: true })
     expect(overview.offers.filter(({ account }: Json) => account === "google").map(({ model, type }: Json) => [model, type])).toEqual([["gemini", "chat"], ["gemini-new", "chat"], ["painter", "image"]])
+  })
+
+  test("an unimportable provider package falls back to the next source", async () => {
+    const gateway = await connected({
+      models: [{ id: "spare", name: "Spare", sources: ["broken/model", "shop/maker/clever"] }],
+    })
+    gateway.catalog.available = [
+      ...ALL,
+      { ...CLAUDE, providerID: "broken", id: "model", modelID: "model", package: "aisdk:@opencode/nonexistent" },
+    ]
+    upstream.reply = PROTOCOLS.shop.last
+    expect((await read(await gateway.ask("spare", { input: "a" }))).text).toBe("A badger")
+  })
+
+  test("isolates session affinity per client for connected providers", async () => {
+    const gateway = await connected({
+      models: [{ id: "local", name: "Local", sources: ["local/model"] }],
+    })
+    gateway.catalog.available = [
+      ...ALL,
+      model("local", "model", "openai-compatible/responses", {
+        settings: { baseURL: "https://local.test/v1", apiKey: "local-token" },
+        compatibility: { supportsPromptCacheKey: true },
+      }),
+    ]
+    upstream.reply = () =>
+      stream(
+        { type: "response.created", response: { id: "resp_1" } },
+        { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", content: [] } },
+        { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "ok" },
+        { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "ok" }] } },
+        { type: "response.completed", response: { id: "resp_1", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+      )
+    const response = await gateway.send(
+      "family",
+      "/v1/responses",
+      { model: "local", input: "hi", stream: true },
+      { headers: { "x-opencode-session-id": "ses_shared" } },
+    )
+    expect((await read(response)).text).toBe("ok")
+    expect(upstream.calls[0].json.prompt_cache_key).toBe("gw:family:ses_shared")
   })
 
   test("don't come unless the config says so", async () => {

@@ -1,6 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
 import type { Account, Client, Config } from "./config"
-import { isCallable } from "./connected"
 import type { Json } from "./json"
 import type { Keys } from "./keys"
 import { providersName } from "./own"
@@ -95,7 +94,7 @@ function modelsOf(account: Account, { own, everything }: Catalog) {
         ? [...theirs(own).filter(answers), ...theirs(everything).filter(draws)]
         : theirs(own).filter(info => draws(info) || (answers(info) && !isFree(info)))
     case "provider":
-      return account.connected ? theirs(own).filter(info => isCallable(info) && (draws(info) || answers(info))) : []
+      return account.connected ? theirs(own).filter(info => draws(info) || answers(info)) : []
     case "direct":
       return theirs(everything).filter(info => answers(info) && isFree(info))
     case "key":

@@ -63,7 +63,16 @@ export async function askSource(gateway: Gateway, source: Source, request: Reque
   try {
     if (account.type === "provider") {
       if (!own || !catalog.own.includes(own)) throw refusals.unknownModel()
-      response = await askProvider(gateway.ctx, catalog, account, own, fitted({ ...fitting, account }), request.headers, signal)
+      response = await askProvider(
+        gateway.ctx,
+        catalog,
+        account,
+        own,
+        fitted({ ...fitting, account }),
+        request.headers,
+        signal,
+        request.client.name,
+      )
     } else {
       const { url, ...init } = await upstreamRequest({
         ...fitting,

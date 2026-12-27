@@ -154,9 +154,12 @@ export async function askProvider(
   payload: Payload,
   headers: Headers,
   signal: AbortSignal,
+  clientName?: string,
 ) {
   const effort = payload instanceof FormData ? undefined : object(payload.reasoning).effort
   const model = await modelOf(ctx, catalog, account, info, effort)
   if (model.kind === "image") return askForImages(model, payload, signal)
-  return askForText(model, object(payload), sessionOf(headers).affinity, signal)
+  const thread = sessionOf(headers).thread
+  const affinity = thread ? (clientName ? `gw:${clientName}:${thread}` : thread) : undefined
+  return askForText(model, object(payload), affinity, signal)
 }
