@@ -85,7 +85,7 @@ export function createHandler(gateway: Gateway) {
     log.set({ model: model?.id ?? JSON.stringify(String(name).slice(0, 80)) })
     // Only names from the settings count. A provider's own model ID or an "account/model" gets the same answer as a typo.
     if (!model || (model.type === "image") !== endpoint.startsWith("images/")) throw refusals.unknownModel()
-    const allowed = allowedSources(config, model, client).filter(source => {
+    const allowed = allowedSources(config, model, client, settings).filter(source => {
       const account = config.accounts.get(source.account)!
       // ChatGPT sign-ins only speak the Responses API, and others are translated only from it.
       const speaksChat = voiceOf(account) !== "chatgpt" && account.type !== "provider"

@@ -68,13 +68,16 @@ export async function watchCatalog(ctx: Pick<Plugin.Context, "model">) {
 export type OpenCatalog = Awaited<ReturnType<typeof watchCatalog>>
 export type Catalog = Awaited<ReturnType<OpenCatalog>>
 
-/** Whether this client may use an account. What the admin connected in OpenCode is for everyone. */
-const mayUse = (config: Config, client: Client, account: string) =>
-  client.accounts.has(account) || config.accounts.get(account)?.type === "provider"
+/** Whether this client may use an account. Per-client overrides in settings win over defaults, except for owner. */
+const mayUse = (config: Config, client: Client, account: string, settings?: Settings) => {
+  const override = client.name !== "owner" ? settings?.clients?.[client.name] : undefined
+  if (override !== undefined) return override.includes(account)
+  return client.accounts.has(account) || config.accounts.get(account)?.type === "provider"
+}
 
 /** The sources of a model this client may use, in order. */
-export function allowedSources(config: Config, model: Model, client: Client) {
-  return model.sources.filter(source => mayUse(config, client, source.account))
+export function allowedSources(config: Config, model: Model, client: Client, settings?: Settings) {
+  return model.sources.filter(source => mayUse(config, client, source.account, settings))
 }
 
 const isFree = ({ cost }: Info) => cost !== undefined && cost.length > 0 && cost.every(({ input, output }) => !input && !output)
@@ -186,7 +189,7 @@ function abilities(config: Config, sources: readonly Source[], catalog: Catalog)
 /** The client's models, as OpenCode's `discovery: { "format": "openrouter" }` reads them. */
 export function listModels(config: Config, settings: Settings, client: Client, catalog: Catalog) {
   const data = settings.models.flatMap(model => {
-    const sources = allowedSources(config, model, client).filter(source => config.accounts.get(source.account)!.type !== "direct")
+    const sources = allowedSources(config, model, client, settings).filter(source => config.accounts.get(source.account)!.type !== "direct")
     if (sources.length === 0) return []
     const can = abilities(config, sources, catalog)
     const parameters = can && [...(can.tools ? ["tools"] : []), ...(can.efforts.length > 0 ? ["reasoning"] : [])]
@@ -222,7 +225,7 @@ export async function homeOf(
   const accounts = new Map<string, boolean>()
   for (const account of config.accounts.keys()) accounts.set(account, await ready(account))
   const models = settings.models.flatMap(model => {
-    const sources = allowedSources(config, model, client).filter(source => accounts.get(source.account))
+    const sources = allowedSources(config, model, client, settings).filter(source => accounts.get(source.account))
     if (sources.length === 0) return []
     const can = abilities(config, sources, catalog)
     return {

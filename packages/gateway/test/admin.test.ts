@@ -247,3 +247,40 @@ describe("a check", () => {
       await expect(gateway.rpc.call("check", { source })).rejects.toThrow("Only a chat model")
   })
 })
+
+describe("per-client account overrides", () => {
+  test("limits or widens which accounts a named client may use without affecting owner", async () => {
+    const gateway = await admin()
+    accepting()
+    await gateway.rpc.call("setKey", { key: "opencode", value: SECRETS.sharedConsole })
+    const before = await gateway.rpc.call("overview")
+
+    // Default signed client ("ela") sees szybki (via go), darmowy, obrazki — NOT prywatny (chatgpt only).
+    expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["szybki", "darmowy", "obrazki"])
+
+    // Restrict "ela" to only "free" — szybki and obrazki disappear for ela, owner still sees everything.
+    const saved1 = await gateway.rpc.call("save", {
+      version: before.version,
+      settings: { ...before.settings, clients: { ela: ["free"] } },
+    })
+    expect(saved1.settings.clients).toEqual({ ela: ["free"] })
+    expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["darmowy"])
+    expect((await gateway.homeFor(await gateway.owner())).models.map((m: any) => m.id)).toEqual([
+      "szybki",
+      "prywatny",
+      "darmowy",
+      "obrazki",
+    ])
+
+    // Forwarding a restricted model for ela returns 404.
+    const denied = await gateway.send(undefined, "/v1/responses", { model: "szybki", input: "x" }, gateway.as(gateway.signed))
+    expect(denied.status).toBe(404)
+
+    // Grant "ela" chatgpt -> prywatny becomes available for ela too.
+    await gateway.rpc.call("save", {
+      version: saved1.version,
+      settings: { ...saved1.settings, clients: { ela: ["chatgpt", "go"] } },
+    })
+    expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["szybki", "prywatny"])
+  })
+})
