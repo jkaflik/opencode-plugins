@@ -160,8 +160,11 @@ export async function askProvider(
   const model = await modelOf(ctx, catalog, account, info, effort)
   if (model.kind === "image") return askForImages(model, payload, signal)
   const body = object(payload)
-  const rawCacheKey = typeof body.prompt_cache_key === "string" ? body.prompt_cache_key.trim().slice(0, 128) : ""
-  const thread = sessionOf(headers).thread || rawCacheKey || undefined
-  const affinity = thread ? (clientName ? `gw:${clientName}:${thread}` : thread) : undefined
+  const rawCacheKey = typeof body.prompt_cache_key === "string" ? body.prompt_cache_key : ""
+  const thread = sessionOf(headers).thread ?? (/^[\w.:-]{1,128}$/.test(rawCacheKey) ? rawCacheKey : undefined)
+  const kind = headers.get("x-opencode-request-kind")?.toLowerCase()
+  if (kind && kind !== "primary")
+    return askForText(model, { ...body, tools: [], tool_choice: "none" }, undefined, signal)
+  const affinity = thread && clientName ? `gw:${clientName}:${thread}` : undefined
   return askForText(model, body, affinity, signal)
 }

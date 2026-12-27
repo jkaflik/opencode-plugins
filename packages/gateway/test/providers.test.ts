@@ -490,6 +490,12 @@ describe("accounts that come by themselves", () => {
     )
     expect((await read(bodyOnly)).text).toBe("ok")
     expect(upstream.calls[2].json.prompt_cache_key).toBe("gw:family:body-thread")
+    for (const [cacheKey, kind] of [["x".repeat(129), "primary"], ["ses_shared", "title"]]) {
+      await read(await gateway.send("family", "/v1/responses",
+        { model: "local", input: "hi", stream: true, prompt_cache_key: cacheKey },
+        { headers: { "x-opencode-request-kind": kind } }))
+      expect(upstream.calls.at(-1)?.json.prompt_cache_key).toBeUndefined()
+    }
   })
 
   test("handles external integration credentials when model settings already carry a local token", async () => {
