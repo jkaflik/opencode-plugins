@@ -61,7 +61,9 @@ function idFor(name: string, taken: ReadonlySet<string>) {
   return id
 }
 
-type Accounts = Pick<Config, "accounts" | "connectedProviders">
+type Accounts = Pick<Config, "accounts" | "connectedProviders"> & {
+  readonly clients?: Config["clients"]
+}
 
 function parseSources(value: unknown, path: string, { accounts, connectedProviders }: Accounts, forgiving: boolean) {
   if (!Array.isArray(value)) throw new Error(`${path} must be a list`)
@@ -129,20 +131,32 @@ const CLIENT_NAME = /^[a-z0-9][a-z0-9_-]*$/i
 
 function parseClientAccounts(
   value: unknown,
-  { accounts, connectedProviders }: Accounts,
+  { accounts, connectedProviders, clients }: Accounts,
   forgiving: boolean,
 ): Readonly<Record<string, readonly string[]>> | undefined {
   if (value === undefined) return undefined
-  const entries = Object.entries(object(value))
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    throw new Error("clientAccounts must be an object")
+  const entries = Object.entries(value as Record<string, unknown>)
   if (entries.length === 0) return undefined
+  const listed = new Set(clients?.map(client => client.name))
   const parsed: Record<string, readonly string[]> = {}
   for (const [name, list] of entries) {
     if (!CLIENT_NAME.test(name)) throw new Error(`clientAccounts.${name} may only use letters, digits, "-" and "_"`)
+    if (name === "owner") throw new Error("clientAccounts cannot override owner")
     if (!Array.isArray(list) || !list.every(item => typeof item === "string"))
       throw new Error(`clientAccounts.${name} must be a list of account names`)
     const allowed: string[] = []
     for (const account of list) {
-      if (accounts.has(account) || connectedProviders) {
+      const found = accounts.get(account)
+      if (found) {
+        // Signed clients have no per-client key files, so non-shared key accounts are only for listed clients.
+        if (found.type === "key" && !found.shared && !listed.has(name)) {
+          if (forgiving) continue
+          throw new Error(`clientAccounts.${name} needs "shared": true in ${account}`)
+        }
+        if (!allowed.includes(account)) allowed.push(account)
+      } else if (connectedProviders) {
         if (!allowed.includes(account)) allowed.push(account)
       } else if (!forgiving) {
         throw new Error(`clientAccounts.${name} names an unknown account: ${account}`)
@@ -158,30 +172,55 @@ const imagesOf = (settings: Settings) =>
 
 export class Changed extends Error {}
 
+/** There are saved settings, but nobody can tell what they say, so nobody knows whom they restrict either. */
+export class Unreadable extends Error {}
+
 /** What the admin set in the app. Until then the settings of the config file count. */
 export class SettingsFile {
   private last: Promise<unknown> = Promise.resolve()
+  private lastGood: Settings | undefined
 
   constructor(private readonly path: string) {}
 
+  /**
+   * The saved settings. When the file breaks or disappears, the last good ones stay, with their restrictions. Without
+   * any it throws `Unreadable`, because the settings of the config file could open what the admin closed.
+   */
   async read(config: Config): Promise<Settings> {
-    const text = await readFile(this.path, "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") console.error(`[gateway] can't read the settings: ${error.code}`)
-      return undefined
-    })
-    if (text === undefined) return config.settings
+    let text: string
     try {
-      return parseSettings(JSON.parse(text), config, { forgiving: true })
+      text = await readFile(this.path, "utf8")
     } catch (error) {
-      console.error(`[gateway] saved settings ignored: ${error instanceof Error ? error.message : error}`)
-      return config.settings
+      const { code } = error as NodeJS.ErrnoException
+      if (code === "ENOENT" && !this.lastGood) return config.settings
+      return this.keep(config, `can't read the settings: ${code}`)
     }
+    try {
+      return (this.lastGood = parseSettings(JSON.parse(text), config, { forgiving: true }))
+    } catch (error) {
+      return this.keep(config, `saved settings ignored: ${error instanceof Error ? error.message : error}`)
+    }
+  }
+
+  /** The same for the owner only, who has to get in to repair them: the settings of the config file stand in. */
+  async readAsOwner(config: Config): Promise<Settings> {
+    return this.read(config).catch(error => {
+      if (error instanceof Unreadable) return config.settings
+      throw error
+    })
+  }
+
+  private keep(config: Config, problem: string) {
+    console.error(`[gateway] ${problem}`)
+    if (!this.lastGood) throw new Unreadable(problem)
+    // The config may have lost an account since then.
+    return parseSettings(settingsToJson(this.lastGood), config, { forgiving: true })
   }
 
   /** Saves the settings made from the ones with this version, one after another. */
   save(config: Config, version: string, value: unknown) {
     const work = this.last.then(async () => {
-      const current = await this.read(config)
+      const current = await this.readAsOwner(config)
       if (versionOf(current) !== version) throw new Changed("Somebody saved other settings in the meantime")
       const next = parseSettings(value, config)
       // Instances draw with the model of this ID, which is in their own config.
@@ -190,6 +229,7 @@ export class SettingsFile {
       const draft = `${this.path}.${randomUUID()}`
       await writeFile(draft, JSON.stringify(settingsToJson(next), undefined, 2))
       await rename(draft, this.path)
+      this.lastGood = next
       return next
     })
     this.last = work.catch(() => {})

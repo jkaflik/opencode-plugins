@@ -1,12 +1,12 @@
 import { askSource, mayMoveOn, tellingOf, type Gateway as Asking, type Outcome } from "./ask"
-import { findClient, type Account, type Client, type Config, type ConfigFile } from "./config"
+import { findClient, OWNER, type Account, type Client, type Config, type ConfigFile } from "./config"
 import { withConnected } from "./connected"
 import { attachments, sealOf } from "./fit"
 import { object, type Json } from "./json"
 import { allowedSources, homeOf, isReady, listModels, type OpenCatalog } from "./models"
 import { errorCode, Refusal, refusalFor, refusals, voiceOf } from "./refusal"
 import { readUsage, relay } from "./relay"
-import { nameOf, type SettingsFile, type Source } from "./settings"
+import { nameOf, Unreadable, type SettingsFile, type Source } from "./settings"
 import type { Endpoint, Payload } from "./upstream"
 
 export const MAX_BODY = 40 * 1024 * 1024
@@ -68,9 +68,16 @@ export interface Gateway extends Asking {
   readonly openCatalog: OpenCatalog
 }
 
-/** The settings, the catalog, and the config with the accounts that come from them. */
-export async function openHome(gateway: Gateway, listed: Config) {
-  const [settings, catalog] = await Promise.all([gateway.settings.read(listed), gateway.openCatalog()])
+/**
+ * The settings, the catalog, and the config with the accounts that come from them. When nobody can read the saved
+ * settings, only the owner gets in.
+ */
+export async function openHome(gateway: Gateway, listed: Config, client: Client) {
+  const read = client.name === OWNER ? gateway.settings.readAsOwner(listed) : gateway.settings.read(listed)
+  const saved = read.catch(error => {
+    throw error instanceof Unreadable ? refusals.noConfig() : error
+  })
+  const [settings, catalog] = await Promise.all([saved, gateway.openCatalog()])
   return { config: withConnected(listed, settings, catalog), settings, catalog }
 }
 
@@ -80,7 +87,7 @@ export function createHandler(gateway: Gateway) {
       throw error instanceof Refusal ? error : refusals.invalidBody()
     })
     const name = payload instanceof FormData ? payload.get("model") : payload.model
-    const { config, settings, catalog } = await openHome(gateway, listed)
+    const { config, settings, catalog } = await openHome(gateway, listed, client)
     const model = settings.models.find(({ id }) => id === name)
     log.set({ model: model?.id ?? JSON.stringify(String(name).slice(0, 80)) })
     // Only names from the settings count. A provider's own model ID or an "account/model" gets the same answer as a typo.
@@ -160,7 +167,7 @@ export function createHandler(gateway: Gateway) {
       if (!client) throw refusals.unknownKey()
       log.set({ client: client.name })
       if (request.method === "GET" && (pathname === "/v1/models" || pathname === "/v1/home")) {
-        const { config, settings, catalog } = await openHome(gateway, listed)
+        const { config, settings, catalog } = await openHome(gateway, listed, client)
         if (pathname === "/v1/models") {
           log.set({ endpoint: "models" })
           return log.answer(Response.json(listModels(config, settings, client, catalog)))

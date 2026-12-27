@@ -188,16 +188,27 @@ function runtime() {
     return { signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(ms)]) }
   }
 
+  function envOnlyTokens() {
+    return process.env.SLACK_TOKENS_FROM_ENV === "1" || process.env.SLACK_TOKENS_FROM_ENV === "true"
+  }
+
   function settings() {
+    const envOnly = envOnlyTokens()
     return { enabled: config.enabled, agent: config.agent, users: config.users, channels: config.channels,
       allowAttachmentOnly: config.allowAttachmentOnly ?? initial.allowAttachmentOnly,
-      revision: config.revision, hasAppToken: Boolean(config.appToken || process.env.SLACK_APP_TOKEN),
-      hasBotToken: Boolean(config.botToken || process.env.SLACK_BOT_TOKEN), status }
+      revision: config.revision,
+      hasAppToken: Boolean(envOnly ? process.env.SLACK_APP_TOKEN : (config.appToken || process.env.SLACK_APP_TOKEN)),
+      hasBotToken: Boolean(envOnly ? process.env.SLACK_BOT_TOKEN : (config.botToken || process.env.SLACK_BOT_TOKEN)), status }
   }
 
   async function connect(snapshot, signal) {
-    const appToken = snapshot.appToken || process.env.SLACK_APP_TOKEN
-    const botToken = snapshot.botToken || process.env.SLACK_BOT_TOKEN
+    const envOnly = envOnlyTokens()
+    const appToken = envOnly ? process.env.SLACK_APP_TOKEN : (snapshot.appToken || process.env.SLACK_APP_TOKEN)
+    const botToken = envOnly ? process.env.SLACK_BOT_TOKEN : (snapshot.botToken || process.env.SLACK_BOT_TOKEN)
+    if (!appToken || !botToken) {
+      setStatus("Missing Slack credentials")
+      return
+    }
     while (!signal.aborted) {
       try {
         const client = await localClient(signal)

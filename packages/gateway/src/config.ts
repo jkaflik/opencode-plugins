@@ -166,12 +166,12 @@ export function parseConfig(text: string): Config {
     root.connectedProviders === undefined
       ? undefined
       : { except: exceptions(root.connectedProviders, "connectedProviders") }
-  const sources = { accounts, connectedProviders }
-  return { ...sources, clients, signedClients, settings: parseSettings(root, sources) }
+  const sources = { accounts, connectedProviders, clients }
+  return { accounts, connectedProviders, clients, signedClients, settings: parseSettings(root, sources) }
 }
 
 /** The instance the gateway runs in. It may use every account. */
-const OWNER = "owner"
+export const OWNER = "owner"
 
 /** The client a bearer key belongs to. Compares against every client, so timing tells nothing about which one. */
 export async function findClient(config: Config, keys: Keys, authorization: string | null): Promise<Client | undefined> {
@@ -190,8 +190,8 @@ async function findSigned(config: Config, keys: Keys, key: string): Promise<Clie
   if (!config.signedClients) return undefined
   const { accounts, except } = config.signedClients
   const [, name, signature] = /^([^.]+)\.([0-9a-f]{64})$/.exec(key) ?? []
-  // A listed client has its own key and its own accounts.
-  if (!name || !NAME.test(name) || except.has(name) || config.clients.some(client => client.name === name)) return undefined
+  // A listed client has its own key and its own accounts. "owner" is reserved for the local gateway owner.
+  if (!name || name === OWNER || !NAME.test(name) || except.has(name) || config.clients.some(client => client.name === name)) return undefined
   const secret = await keys.signingSecret()
   if (!secret) return undefined
   const expected = createHmac("sha256", secret).update(name).digest()

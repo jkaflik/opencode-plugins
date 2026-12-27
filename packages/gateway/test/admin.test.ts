@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { createHmac } from "node:crypto"
-import { readFile, stat, writeFile } from "node:fs/promises"
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { CODEX, config, CONSOLE, failure, harness, SECRETS, sse, started, upstream } from "./harness"
+import { CODEX, config, CONSOLE, failure, harness, refused, SECRETS, sse, started, upstream } from "./harness"
 
 harness()
 
@@ -127,11 +127,16 @@ describe("saving", () => {
     expect(answers.map(answer => answer.type)).toEqual([undefined, "changed"])
   })
 
-  test("a file that broke or names an account that is gone doesn't stop anybody", async () => {
+  test("a file that broke lets the owner in to repair it, and one that names an account that is gone still counts", async () => {
     const gateway = await admin()
     const file = join(gateway.stateDirectory, "settings.json")
     await writeFile(file, "{")
-    expect((await gateway.rpc.call("overview")).settings.default).toBe("szybki")
+    const { version, settings } = await gateway.rpc.call("overview")
+    expect(settings.default).toBe("szybki")
+    expect((await gateway.homeFor(await gateway.owner())).default).toBe("szybki")
+    expect((await gateway.send(undefined, "/v1/home", undefined, gateway.as(gateway.signed))).status).toBe(503)
+    expect((await gateway.rpc.call("save", { version, settings })).version).toBe(version)
+    expect((await gateway.homeFor(gateway.signed)).default).toBe("darmowy")
     await writeFile(file, JSON.stringify({ default: "x", models: [{ id: "x", name: "X", sources: ["gone/a", "go/kimi"] }] }))
     expect((await gateway.rpc.call("overview")).settings.models[0].sources).toEqual(["go/kimi"])
   })
@@ -277,10 +282,97 @@ describe("per-client account overrides", () => {
     expect(denied.status).toBe(404)
 
     // Grant "ola" chatgpt -> prywatny becomes available for ola too.
-    await gateway.rpc.call("save", {
+    const saved2 = await gateway.rpc.call("save", {
       version: saved1.version,
       settings: { ...saved1.settings, clientAccounts: { ola: ["chatgpt", "go"] } },
     })
     expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["szybki", "prywatny"])
+
+    // Malformed clientAccounts values and owner overrides are rejected instead of silently ignored.
+    for (const bad of [null, [], "ola", { owner: ["free"] }]) {
+      const err = await gateway.rpc
+        .call("save", { version: saved2.version, settings: { ...saved2.settings, clientAccounts: bad } })
+        .catch(e => e)
+      expect(err).toMatchObject({ type: "invalid" })
+    }
+
+    // Signed client named "owner" is refused.
+    const ownerSigned = `owner.${createHmac("sha256", SECRETS.signing).update("owner").digest("hex")}`
+    expect((await gateway.send(undefined, "/v1/home", undefined, gateway.as(ownerSigned))).status).toBe(401)
+
+    // Corrupted settings.json retains the last-known-good clientAccounts restrictions.
+    const saved3 = await gateway.rpc.call("save", {
+      version: saved2.version,
+      settings: { ...saved2.settings, clientAccounts: { ola: ["free"] } },
+    })
+    expect(saved3.settings.clientAccounts).toEqual({ ola: ["free"] })
+    await writeFile(join(gateway.stateDirectory, "settings.json"), "{broken")
+    expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["darmowy"])
+  })
+
+  test("settings nobody can read since the start close the gateway to everybody but the owner", async () => {
+    const gateway = await admin()
+    const file = join(gateway.stateDirectory, "settings.json")
+    const restricted = { models: home().models, clientAccounts: { ola: ["free"] } }
+    const breaks: [string, () => Promise<unknown>][] = [
+      ["not JSON", () => writeFile(file, JSON.stringify(restricted).slice(0, -5))],
+      ["not settings", () => writeFile(file, "[]")],
+      ["wrong restrictions", () => writeFile(file, JSON.stringify({ ...restricted, clientAccounts: { ola: "free" } }))],
+      ["not a file", () => rm(file).then(() => mkdir(file))],
+    ]
+    const owner = gateway.as(await gateway.owner())
+    for (const [, breakIt] of breaks) {
+      await breakIt()
+      // Signed clients and the ones listed in the config alike.
+      await gateway.writeConfig({ ...home(), clients: config().clients })
+      for (const init of [gateway.as(gateway.signed), gateway.as(SECRETS.family)]) {
+        for (const path of ["/v1/home", "/v1/models"])
+          await refused(await gateway.send(undefined, path, undefined, init), 503, "not_configured", /Spróbuj/)
+        for (const path of ["/v1/responses", "/v1/chat/completions"])
+          await refused(await gateway.send(undefined, path, { model: "szybki", input: "x" }, init), 503, "not_configured", /Spróbuj/)
+        const drawing = await gateway.send(undefined, "/v1/images/generations", { model: "obrazki", prompt: "x" }, init)
+        await refused(drawing, 503, "not_configured", /Spróbuj/)
+      }
+      expect((await gateway.send(undefined, "/v1/models", undefined, owner)).status).toBe(200)
+      expect((await gateway.rpc.call("overview")).settings.default).toBe("szybki")
+    }
+    expect(upstream.calls).toHaveLength(0)
+
+    await rm(file, { recursive: true })
+    await writeFile(file, JSON.stringify(restricted))
+    expect((await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)).toEqual(["darmowy"])
+  })
+
+  test("restrictions stay when the file with them disappears", async () => {
+    const gateway = await admin()
+    accepting()
+    await gateway.rpc.call("setKey", { key: "opencode", value: SECRETS.sharedConsole })
+    const file = join(gateway.stateDirectory, "settings.json")
+    const ids = async () => (await gateway.homeFor(gateway.signed)).models.map((m: any) => m.id)
+    // Without a file from the start, the config counts.
+    expect(await ids()).toEqual(["szybki", "darmowy", "obrazki"])
+
+    // Only read, never saved here, as after a restart.
+    await writeFile(file, JSON.stringify({ models: home().models, clientAccounts: { ola: ["free"] } }))
+    expect(await ids()).toEqual(["darmowy"])
+    await rm(file)
+    expect(await ids()).toEqual(["darmowy"])
+    const denied = await gateway.send(undefined, "/v1/responses", { model: "szybki", input: "x" }, gateway.as(gateway.signed))
+    expect(denied.status).toBe(404)
+
+    // The admin still sees them, and saving writes them back.
+    const { version, settings } = await gateway.rpc.call("overview")
+    expect(settings.clientAccounts).toEqual({ ola: ["free"] })
+    await gateway.rpc.call("save", { version, settings })
+    expect(JSON.parse(await readFile(file, "utf8")).clientAccounts).toEqual({ ola: ["free"] })
+
+    // An account that left the config in the meantime doesn't break the kept settings.
+    await rm(file)
+    const { go, ...accounts } = home().accounts
+    await gateway.writeConfig({
+      ...home(), accounts, signedClients: { accounts: ["console", "free"] }, default: "prywatny", models: home().models.slice(1),
+    })
+    expect(await ids()).toEqual(["darmowy"])
+    expect((await gateway.rpc.call("overview")).settings.models[0].sources).toEqual(["chatgpt/gpt-fast"])
   })
 })

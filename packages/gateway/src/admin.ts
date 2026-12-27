@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin"
 import { checkSource } from "./ask"
-import type { Client, Config } from "./config"
+import { OWNER, type Client, type Config } from "./config"
 import { openHome, type Gateway } from "./handler"
 import { isPlainKey } from "./keys"
 import { isReady, listOffers } from "./models"
@@ -21,7 +21,7 @@ export function registerAdmin(ctx: Plugin.Context, gateway: Gateway) {
     if (!config) throw new Error("The gateway has no valid config")
     return config
   }
-  const owner = (config: Config): Client => ({ name: "owner", accounts: new Set(config.accounts.keys()) })
+  const owner = (config: Config): Client => ({ name: OWNER, accounts: new Set(config.accounts.keys()) })
 
   /** The accounts that use this shared key. */
   const usersOf = (config: Config, key: string) => {
@@ -36,7 +36,8 @@ export function registerAdmin(ctx: Plugin.Context, gateway: Gateway) {
 
   return ctx.rpc.register(Admin, {
     async overview() {
-      const { config, settings, catalog } = await openHome(gateway, await current())
+      const listed = await current()
+      const { config, settings, catalog } = await openHome(gateway, listed, owner(listed))
       const accounts = await Promise.all(
         Array.from(config.accounts, async ([id, account]) => ({
           id,
@@ -71,7 +72,8 @@ export function registerAdmin(ctx: Plugin.Context, gateway: Gateway) {
 
     async check(input) {
       const { source: name } = input as { source: string }
-      const { config, settings, catalog } = await openHome(gateway, await current())
+      const listed = await current()
+      const { config, settings, catalog } = await openHome(gateway, listed, owner(listed))
       const offer = listOffers(config, settings, catalog).find(({ source }) => source === name)
       if (offer?.type !== "chat") throw new Error("Only a chat model can be asked for a word")
       const account = config.accounts.get(offer.account)!

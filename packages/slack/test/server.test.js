@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { runConnectionCycle } from "../src/server.js"
+import { initial, validate } from "../src/settings.js"
 
 function makeEventStream() {
   const queue = []
@@ -130,4 +131,16 @@ test("runConnectionCycle buffers events until onIdentity creates bridge and igno
 
   expect(socketStarts).toBe(1)
   expect(delivered).toEqual(["session.inbox.delivered", "session.step.ended", "session.execution.succeeded"])
+})
+
+test("SLACK_TOKENS_FROM_ENV never persists tokens in SQLite and allows enabling before pod restart", () => {
+  const next = validate(
+    { enabled: true, users: "U12345", channels: "", agent: "", revision: 0, appToken: "xapp-secret", botToken: "xoxb-secret" },
+    { ...initial, appToken: "xapp-old", botToken: "xoxb-old" },
+    { SLACK_TOKENS_FROM_ENV: "1" },
+  )
+  expect(next.appToken).toBe("")
+  expect(next.botToken).toBe("")
+  expect(next.enabled).toBe(true)
+  expect(next.users).toBe("U12345")
 })

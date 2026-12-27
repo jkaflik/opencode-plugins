@@ -87,6 +87,8 @@ The gateway speaks plain HTTP. Keep its port on a private network and let in onl
 
 `default` and `models` count until the admin saves others in the app. The config and the key files are read again when they change, without a restart. A config with a mistake is reported in the log, and the last good one stays.
 
+The saved settings also hold what single clients may use (`clientAccounts`), so they never give way to the config by accident. When their file breaks or disappears, the last good ones stay until a restart. When the gateway starts with a file it can't read, every client gets `503`. Only the owner gets in, with the settings of the config, and saving in the app replaces the broken file. That also drops the restrictions it held, so set them again.
+
 ## Every provider the admin connects
 
 ```json
