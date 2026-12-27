@@ -99,18 +99,9 @@ With this field, each provider connected in this OpenCode is an account for **ev
 
 A provider that is away for a while keeps its place in the settings. Until it is back, the next source stands in.
 
-These accounts are asked through `@opencode/ai`, with the settings, headers and thinking times from OpenCode's catalog. The gateway translates the Responses API into the words of the provider and back: pictures and PDFs, tools, thoughts with their signatures, usage and errors. Image models work too. `/v1/chat/completions` doesn't use these accounts.
+These accounts are asked through `@opencode/ai` (or a plugin's own `@opencode/ai` package URL), with the settings, headers and thinking times from OpenCode's catalog. The gateway translates the Responses API into the words of the provider and back: pictures and PDFs, tools, thoughts with their signatures, usage and errors. Image models work too. `/v1/chat/completions` doesn't use these accounts.
 
-Most providers work, among them Anthropic, Google (a Gemini key), OpenRouter, Vercel AI Gateway, Mistral, xAI, Groq, DeepSeek, and any OpenAI-compatible server. These don't, so they aren't offered:
-
-| Provider                                                                    | Why                                                                                                              |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| GitHub Copilot, Google AI plans, Bifrost, Kong, Portkey, Snowflake Cortex   | OpenCode finishes each of their requests inside a session, where a plugin can't reach                            |
-| Amazon Bedrock, Google Vertex AI                                            | They sign in with a cloud profile of the machine                                                                 |
-| Claude Agent                                                                | Left out on purpose. It runs a program on this machine and has no API to call                                    |
-| GitLab, SAP AI Core, watsonx and others with a package of the AI SDK        | They don't use `@opencode/ai`                                                                                    |
-| Azure with the Azure CLI sign-in                                            | The sign-in belongs to a program on the machine. Azure with a key works                                          |
-| ChatGPT and OpenCode                                                        | They have account types of their own, `connection` and `key`                                                     |
+Every provider in OpenCode's catalog is discovered except `home`, providers already covered by `accounts`, and providers listed in `connectedProviders.except`. List any provider you do not want to share (such as `claude-agent` or local-only integrations) in `except`. If a provider's package cannot be loaded by `@opencode/ai`, requests to it fail cleanly and fall back to the next source.
 
 ## For the admin's app
 

@@ -58,9 +58,10 @@ async function keyFor(
   account: Account,
   provider: ReturnType<Catalog["providers"]["get"]>,
   info: Info,
+  allSettings: Json,
 ): Promise<Json> {
   const connection = await ctx.integration.connection.active(provider?.integrationID ?? account.provider)
-  const configured = KEYS.some(name => info.settings?.[name])
+  const configured = KEYS.some(name => allSettings[name])
   // A server at home may need no key at all.
   if (!connection) return configured || provider?.activation !== "enabled" ? {} : { apiKey: false }
   const credential = await ctx.integration.connection.resolve(connection).catch((error: unknown) => {
@@ -68,6 +69,7 @@ async function keyFor(
     throw refusals.connectionExpired(account.name)
   })
   if (credential?.type === "key") return { apiKey: credential.key }
+  if (credential?.type === "external") return configured ? {} : { apiKey: false }
   if (credential?.type !== "oauth") throw refusals.notConnected(account.name)
   return { [info.package?.startsWith("@opencode/ai/providers/anthropic") ? "authToken" : "apiKey"]: credential.access }
 }
@@ -104,9 +106,9 @@ export async function modelOf(
   info: Info,
   effort: unknown,
 ): Promise<LanguageModel | ImageModel> {
-  const key = await keyFor(ctx, account, catalog.providers.get(account.provider), info)
   const variant = info.variants.find(({ id }) => id === effort)
   const all = merge(info.settings, variant?.settings)
+  const key = await keyFor(ctx, account, catalog.providers.get(account.provider), info, all)
   const settings = without(all, [...OWN_SETTINGS, "extraBody", ...(Object.keys(key).length > 0 ? KEYS : [])])
   if (typeof settings.baseURL === "string")
     settings.baseURL = settings.baseURL.replace(/\$\{([^}]+)\}/g, (text, name) => process.env[name] ?? text)

@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { type Credential, config, failure, harness, refused, SECRETS, started, upstream, until } from "./harness"
 
 harness()
@@ -469,7 +473,82 @@ describe("accounts that come by themselves", () => {
       { headers: { "x-opencode-session-id": "ses_shared" } },
     )
     expect((await read(response)).text).toBe("ok")
+    const other = await gateway.send(
+      "admin",
+      "/v1/responses",
+      { model: "local", input: "hi", stream: true },
+      { headers: { "x-opencode-session-id": "ses_shared" } },
+    )
+    expect((await read(other)).text).toBe("ok")
     expect(upstream.calls[0].json.prompt_cache_key).toBe("gw:family:ses_shared")
+    expect(upstream.calls[1].json.prompt_cache_key).toBe("gw:admin:ses_shared")
+
+    const bodyOnly = await gateway.send(
+      "family",
+      "/v1/responses",
+      { model: "local", input: "hi", stream: true, prompt_cache_key: "body-thread" },
+    )
+    expect((await read(bodyOnly)).text).toBe("ok")
+    expect(upstream.calls[2].json.prompt_cache_key).toBe("gw:family:body-thread")
+  })
+
+  test("handles external integration credentials when model settings already carry a local token", async () => {
+    const gateway = await connected({
+      models: [{ id: "local", name: "Local", sources: ["ext/model"] }],
+    })
+    gateway.signIns["ext"] = { credential: { type: "external" } as unknown as Credential, connected: true }
+    gateway.catalog.available = [
+      ...ALL,
+      model("ext", "model", "openai-compatible/responses", {
+        settings: { baseURL: "https://local.test/v1", apiKey: "local-token" },
+      }),
+    ]
+    upstream.reply = () =>
+      stream(
+        { type: "response.created", response: { id: "resp_ext" } },
+        { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", content: [] } },
+        { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "ext-ok" },
+        { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: "ext-ok" }] } },
+        { type: "response.completed", response: { id: "resp_ext", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+      )
+    expect((await read(await gateway.ask("local", { input: "hi" }))).text).toBe("ext-ok")
+    expect(upstream.calls[0].headers.get("authorization")).toBe("Bearer local-token")
+  })
+
+  test("loads a file:// image provider package dynamically", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gw-file-img-"))
+    const modPath = join(dir, "image-provider.mjs")
+    writeFileSync(
+      modPath,
+      `export { model } from ${JSON.stringify(import.meta.resolve("@opencode/ai/providers/google/images"))};\n`,
+    )
+    try {
+      const gateway = await connected({
+        models: [{ id: "obrazki", name: "Obrazki", type: "image", sources: ["local-img/painter"] }],
+      })
+      gateway.catalog.available = [
+        ...ALL,
+        {
+          ...PAINTER,
+          providerID: "local-img",
+          id: "painter",
+          modelID: "painter",
+          package: pathToFileURL(modPath).href,
+          settings: { baseURL: "https://local.test/v1beta", apiKey: "img-secret" },
+          headers: { "x-local-token": "img-secret" },
+        },
+      ]
+      upstream.reply = () =>
+        Response.json({
+          candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }] }, finishReason: "STOP" }],
+        })
+      const response = await gateway.send("family", "/v1/images/generations", { model: "obrazki", prompt: "a star", size: "1024x1024" })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({ data: [{ b64_json: "iVBORw0KGgo=" }] })
+      expect(upstream.calls[0].headers.get("x-local-token")).toBe("img-secret")
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test("don't come unless the config says so", async () => {
