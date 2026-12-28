@@ -10,6 +10,11 @@ interface Provider {
   readonly provider: string
 }
 
+interface Exposable {
+  /** Whether clients that may use the account get all its models under their own IDs, without a line in the settings. */
+  readonly expose?: boolean
+}
+
 /**
  * Where models come from: a sign-in OpenCode keeps, or an OpenAI-compatible API with a key per client or one for all.
  * A `provider` isn't in the config: it is any other one the admin connected in OpenCode.
@@ -19,9 +24,9 @@ interface Provider {
  */
 export type Account = Provider &
   (
-    | { readonly type: "connection"; readonly integration: "openai" }
-    | { readonly type: "connection"; readonly integration: "opencode"; readonly baseURL: string }
-    | { readonly type: "key"; readonly baseURL: string; readonly shared: boolean; readonly key: string }
+    | ({ readonly type: "connection"; readonly integration: "openai" } & Exposable)
+    | ({ readonly type: "connection"; readonly integration: "opencode"; readonly baseURL: string } & Exposable)
+    | ({ readonly type: "key"; readonly baseURL: string; readonly shared: boolean; readonly key: string } & Exposable)
     | { readonly type: "direct" }
     | { readonly type: "provider"; readonly connected: boolean }
   )
@@ -90,13 +95,16 @@ function parseAccount(id: string, value: unknown, path: string): Account {
     return { host: url.hostname, baseURL: url.href.replace(/\/+$/, "") }
   }
   const name = text("name", id)
+  const { expose = false } = account
+  if (typeof expose !== "boolean") throw new Error(`${path}.expose must be true or false`)
   if (account.type === "connection") {
     if (account.integration === "openai")
-      return { type: "connection", integration: "openai", name, provider: text("provider", "openai") }
+      return { type: "connection", integration: "openai", name, provider: text("provider", "openai"), expose }
     if (account.integration !== "opencode") throw new Error(`${path}.integration must be "openai" or "opencode"`)
     const { baseURL } = address()
-    return { type: "connection", integration: "opencode", baseURL, name, provider: text("provider", "opencode") }
+    return { type: "connection", integration: "opencode", baseURL, name, provider: text("provider", "opencode"), expose }
   }
+  if (account.type === "direct" && expose) throw new Error(`${path}.expose can't be true: the gateway never asks a "direct" account`)
   if (account.type === "direct") return { type: "direct", name, provider: text("provider", "opencode") }
   if (account.type !== "key") throw new Error(`${path}.type must be "connection", "key" or "direct"`)
   const { host, baseURL } = address()
@@ -104,7 +112,7 @@ function parseAccount(id: string, value: unknown, path: string): Account {
   const provider = text("provider", host.endsWith("opencode.ai") ? "opencode" : "openai")
   const key = text("key", id)
   if (!NAME.test(key)) throw new Error(`${path}.key may only use letters, digits, "-" and "_"`)
-  return { type: "key", baseURL, shared: account.shared ?? false, key, name, provider }
+  return { type: "key", baseURL, shared: account.shared ?? false, key, name, provider, expose }
 }
 
 /** Reads a whole config or throws with the path of the first problem, so a typo never half-applies. */

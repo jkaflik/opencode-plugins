@@ -14,7 +14,7 @@ client's OpenCode → gateway key → plugin in the admin's OpenCode process
 
 - **Only allowed accounts.** A client reaches a model only through the accounts it may use. A client without `chatgpt` there never uses the ChatGPT subscription. With `connectedProviders`, everyone may also use the other providers the admin connected.
 - **No borrowed keys.** A `key` account has one key per client, or one for everybody if it says `shared`. Without it the account isn't used.
-- **Only names from the settings.** A provider's own model ID, or a name such as `chatgpt/gpt-6-luna`, gets the same answer as a typo.
+- **Only names from the settings.** A provider's own model ID, or a name such as `chatgpt/gpt-6-luna`, gets the same answer as a typo. Only an account with `expose` also opens its models under their own IDs, at an address of its own.
 - **The next source stands in** when one doesn't respond, isn't signed in or doesn't have the model. After a used-up limit or budget it does so only with `pastLimit`, because the next one may cost money. Once a part of the answer is out, nothing takes over.
 - **A request fits its source.** A picture goes to the first source that reads pictures. The thinking time is changed to one the source knows. Encrypted thoughts of another source are left out, because a provider refuses the whole conversation over them.
 - **Plain refusals.** When nobody answers, the person reads one short Polish sentence about the first source, such as "Wykorzystano limit konta ChatGPT. Odnowi się dziś o 18:40."
@@ -80,6 +80,7 @@ The gateway speaks plain HTTP. Keep its port on a private network and let in onl
   - `connection` uses a sign-in saved in OpenCode, which renews it. With `"integration": "openai"` it is ChatGPT. With `"integration": "opencode"` it is an OpenCode account, where one sign-in opens both Go and the models paid from the balance, each at its own `baseURL`. Everyone then shares the limits of Go and the balance. To give the others a budget of their own, use a `key` account.
   - `key` calls an OpenAI-compatible API with the key from the file `<keysDirectory>/<account>-<client>`, here `console-anna`. With `"shared": true` everyone uses one key, from `<key>.shared`, and so one spending limit. Accounts with the same `key` share it.
   - `direct` is for free models, which their provider only gives to OpenCode itself. The gateway never asks them. It tells the instances which ones to offer, and each asks by itself. They can't stand in for others.
+  - `"expose": true` on a `connection` or `key` account also gives its clients every model it has, without a line in `models`. See [All models of an account](#all-models-of-an-account).
   - `name` is for the admin, and `provider` is the one in OpenCode's catalog that describes the models.
 - **`clients`**: who may connect, and through which accounts. The file holds only a hash of each key, so it isn't secret.
 - **`models`**: the names clients see, in the order of their menu. `sources` are asked in order, skipping accounts the client may not use. `effort` is the thinking time when the person didn't choose one, and `pastLimit` lets the next source stand in also after a used-up limit.
@@ -88,6 +89,21 @@ The gateway speaks plain HTTP. Keep its port on a private network and let in onl
 `default` and `models` count until the admin saves others in the app. The config and the key files are read again when they change, without a restart. A config with a mistake is reported in the log, and the last good one stays.
 
 The saved settings also hold what single clients may use (`clientAccounts`), so they never give way to the config by accident. When their file breaks or disappears, the last good ones stay until a restart. When the gateway starts with a file it can't read, every client gets `503`. Only the owner gets in, with the settings of the config, and saving in the app replaces the broken file. That also drops the restrictions it held, so set them again.
+
+## All models of an account
+
+```json
+"go": { "type": "connection", "integration": "opencode", "provider": "opencode-go", "baseURL": "https://opencode.ai/inference/go/openai/v1", "expose": true }
+```
+
+Whoever may use this account, by `clients`, `signedClients` or `clientAccounts`, can then ask it for any of its models by the provider's own ID:
+
+- `GET /v1/accounts/go/models` lists them for OpenCode's `discovery`.
+- `POST /v1/accounts/go/responses`, `/chat/completions`, `/images/generations` and `/images/edits` work like the same addresses under `/v1`. Nothing stands in when the account doesn't answer. A ChatGPT account has no `/chat/completions`.
+
+The models are the ones the admin's app offers from this account, so deprecated ones and OpenCode's free ones stay out. For anybody else, and for an account without `expose`, the answer is the same `404` as for a typo.
+
+`GET /v1/home` lists these accounts in `providers`, each with its models, when they are ready. The field is missing when there are none, and always for the owner, whose OpenCode has the real providers.
 
 ## Every provider the admin connects
 

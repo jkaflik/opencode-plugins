@@ -107,6 +107,18 @@ describe("a config that isn't right is refused as a whole", () => {
       value => ({ ...value, accounts: { ...value.accounts, console: { ...shared.console, shared: "yes" } } }),
       /accounts\.console\.shared/,
     ],
+    "an exposure that isn't true or false": [
+      value => ({ ...value, accounts: { ...value.accounts, console: { ...shared.console, expose: "yes" } } }),
+      /accounts\.console\.expose must be true or false/,
+    ],
+    "an exposure of a sign-in that isn't true or false": [
+      value => ({ ...value, accounts: { ...value.accounts, chatgpt: { type: "connection", integration: "openai", expose: null } } }),
+      /accounts\.chatgpt\.expose must be true or false/,
+    ],
+    "an exposure of models that need no account": [
+      value => ({ ...value, accounts: { ...value.accounts, free: { type: "direct", expose: true } } }),
+      /accounts\.free\.expose can't be true/,
+    ],
     "signed clients with an account that has a key for each client": [
       value => ({ ...value, signedClients: { accounts: ["console"] } }),
       /needs "shared": true in console/,
@@ -140,6 +152,21 @@ describe("a config that isn't right is refused as a whole", () => {
       sources: [{ account: "console", model: "vendor/model" }],
     })
   })
+})
+
+test("a sign-in or a key may be exposed, and isn't unless the config says so", () => {
+  const go = { type: "connection", integration: "opencode", baseURL: "https://go.test" }
+  const accounts = {
+    chatgpt: { type: "connection", integration: "openai", expose: true },
+    go: { ...go, expose: true },
+    console: { type: "key", baseURL: CONSOLE, expose: true },
+    closed: { ...go, expose: false },
+    plain: go,
+    free: { type: "direct", expose: false },
+  }
+  const parsed = parseConfig(JSON.stringify({ accounts, clients: {}, models: [] }))
+  const exposed = Array.from(parsed.accounts).filter(([, account]) => "expose" in account && account.expose)
+  expect(exposed.map(([name]) => name)).toEqual(["chatgpt", "go", "console"])
 })
 
 describe("a changed file counts without a restart", () => {

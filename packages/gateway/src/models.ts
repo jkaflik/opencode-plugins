@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
-import type { Account, Client, Config } from "./config"
+import { OWNER, type Account, type Client, type Config } from "./config"
 import type { Json } from "./json"
 import type { Keys } from "./keys"
 import { providersName } from "./own"
@@ -69,7 +69,7 @@ export type Catalog = Awaited<ReturnType<OpenCatalog>>
 
 /** Whether this client may use an account. Per-client overrides in settings win over defaults, except for owner. */
 const mayUse = (config: Config, client: Client, account: string, settings?: Settings) => {
-  const override = client.name !== "owner" ? settings?.clientAccounts?.[client.name] : undefined
+  const override = client.name !== OWNER ? settings?.clientAccounts?.[client.name] : undefined
   if (override !== undefined) return override.includes(account)
   return client.accounts.has(account) || config.accounts.get(account)?.type === "provider"
 }
@@ -100,6 +100,20 @@ function modelsOf(account: Account, { own, everything }: Catalog) {
     case "key":
       return theirs(everything).filter(info => draws(info) || (answers(info) && !(account.provider === "opencode" && isFree(info))))
   }
+}
+
+/** The models of an account with `expose`, each once: the catalog may hold one twice, and OpenCode's own entry comes first. */
+export function exposedModels(account: Account, catalog: Catalog) {
+  const models = new Map<string, Info>()
+  for (const info of modelsOf(account, catalog)) if (!models.has(info.id)) models.set(info.id, info)
+  return Array.from(models.values())
+}
+
+/** The account with this name, if this client may ask it for any of its models. */
+export function exposedAccount(config: Config, name: string, client: Client, settings: Settings) {
+  const account = config.accounts.get(name)
+  if (!account || account.type === "direct" || account.type === "provider" || !account.expose) return undefined
+  return mayUse(config, client, name, settings) ? account : undefined
 }
 
 export interface Offer {
@@ -185,34 +199,57 @@ function abilities(config: Config, sources: readonly Source[], catalog: Catalog)
   }
 }
 
-/** The client's models, as OpenCode's `discovery: { "format": "openrouter" }` reads them. */
+const typeOf = (info: Info): Model["type"] => (info.type === "image" ? "image" : "chat")
+
+/** One model, as OpenCode's `discovery: { "format": "openrouter" }` reads it. */
+function listed({ id, name, type }: Pick<Model, "id" | "name" | "type">, can: ReturnType<typeof abilities>) {
+  const parameters = can && [...(can.tools ? ["tools"] : []), ...(can.efforts.length > 0 ? ["reasoning"] : [])]
+  // What the catalog doesn't know is left out, and OpenCode assumes its defaults.
+  return {
+    id,
+    object: "model",
+    created: 0,
+    owned_by: "gateway",
+    name,
+    context_length: can?.context,
+    max_input_tokens: can?.input,
+    max_output_tokens: can?.output,
+    architecture: { input_modalities: can?.reads, output_modalities: [type === "image" ? "image" : "text"] },
+    supported_parameters: parameters,
+    reasoning: can && can.efforts.length > 0 ? { supported_efforts: can.efforts } : undefined,
+  }
+}
+
+/** The client's models from the settings. */
 export function listModels(config: Config, settings: Settings, client: Client, catalog: Catalog) {
   const data = settings.models.flatMap(model => {
     const sources = allowedSources(config, model, client, settings).filter(source => config.accounts.get(source.account)!.type !== "direct")
     if (sources.length === 0) return []
-    const can = abilities(config, sources, catalog)
-    const parameters = can && [...(can.tools ? ["tools"] : []), ...(can.efforts.length > 0 ? ["reasoning"] : [])]
-    // What the catalog doesn't know is left out, and OpenCode assumes its defaults.
-    return {
-      id: model.id,
-      object: "model",
-      created: 0,
-      owned_by: "gateway",
-      name: model.name,
-      context_length: can?.context,
-      max_input_tokens: can?.input,
-      max_output_tokens: can?.output,
-      architecture: { input_modalities: can?.reads, output_modalities: [model.type === "image" ? "image" : "text"] },
-      supported_parameters: parameters,
-      reasoning: can && can.efforts.length > 0 ? { supported_efforts: can.efforts } : undefined,
-    }
+    return listed(model, abilities(config, sources, catalog))
   })
   return { object: "list", data }
+}
+
+/** Every model of an exposed account with what it can do. */
+const describeExposed = (config: Config, name: string, account: Account, catalog: Catalog) =>
+  exposedModels(account, catalog).map(info => ({
+    id: info.id,
+    name: info.name ?? info.id,
+    type: typeOf(info),
+    can: abilities(config, [{ account: name, model: info.id }], catalog),
+  }))
+
+/** The models of one exposed account, or undefined when this client can't ask it for them. */
+export function listAccountModels(config: Config, accountName: string, client: Client, catalog: Catalog, settings: Settings) {
+  const account = exposedAccount(config, accountName, client, settings)
+  if (!account) return undefined
+  return { object: "list", data: describeExposed(config, accountName, account, catalog).map(model => listed(model, model.can)) }
 }
 
 /**
  * Everything the `home-models` plugin of an instance needs: the models this client can really use now, in the order of
  * the menu, and which one a new conversation starts with. `direct` ones come as a list to take the first existing from.
+ * `providers` are the exposed accounts with all their models. It is missing when there are none.
  */
 export async function homeOf(
   config: Config,
@@ -237,9 +274,17 @@ export async function homeOf(
     }
   })
   const chats = models.filter(model => model.type === "chat")
+  // The owner's instance has the real providers, and these would take their place and send it back to itself.
+  const exposed = client.name === OWNER ? [] : Array.from(config.accounts.keys()).filter(name => accounts.get(name))
+  const providers = exposed.flatMap(name => {
+    const account = exposedAccount(config, name, client, settings)
+    const models = account ? describeExposed(config, name, account, catalog) : []
+    return account && models.length > 0 ? { account: name, id: account.provider, name: account.name, models } : []
+  })
   return {
     version: versionOf(settings),
     default: (chats.find(model => model.id === settings.default) ?? chats.at(0))?.id,
     models,
+    ...(providers.length > 0 ? { providers } : {}),
   }
 }

@@ -3,10 +3,20 @@ import { findClient, OWNER, type Account, type Client, type Config, type ConfigF
 import { withConnected } from "./connected"
 import { attachments, sealOf } from "./fit"
 import { object, type Json } from "./json"
-import { allowedSources, homeOf, isReady, listModels, type OpenCatalog } from "./models"
+import {
+  allowedSources,
+  exposedAccount,
+  exposedModels,
+  homeOf,
+  isReady,
+  listAccountModels,
+  listModels,
+  type Catalog,
+  type OpenCatalog,
+} from "./models"
 import { errorCode, Refusal, refusalFor, refusals, voiceOf } from "./refusal"
 import { readUsage, relay } from "./relay"
-import { nameOf, Unreadable, type SettingsFile, type Source } from "./settings"
+import { nameOf, Unreadable, type Model, type Settings, type SettingsFile, type Source } from "./settings"
 import type { Endpoint, Payload } from "./upstream"
 
 export const MAX_BODY = 40 * 1024 * 1024
@@ -16,6 +26,14 @@ const ENDPOINTS: Readonly<Record<string, Endpoint | undefined>> = {
   "/v1/chat/completions": "chat/completions",
   "/v1/images/generations": "images/generations",
   "/v1/images/edits": "images/edits",
+}
+
+/** `/v1/accounts/<account>/<rest>` works like `/v1/<rest>`, with the account's own models. The name can't hold a path. */
+const ACCOUNT_PATH = /^\/v1\/accounts\/([a-z0-9][a-z0-9_-]*)(\/.+)$/i
+
+function route(pathname: string) {
+  const [, account, rest] = ACCOUNT_PATH.exec(pathname) ?? []
+  return account ? { account, path: `/v1${rest}` } : { account: undefined, path: pathname }
 }
 
 // The rest stays behind: encoding and length describe bytes fetch has already unpacked, and limits are the account's.
@@ -81,15 +99,57 @@ export async function openHome(gateway: Gateway, listed: Config, client: Client)
   return { config: withConnected(listed, settings, catalog), settings, catalog }
 }
 
+interface Home {
+  readonly config: Config
+  readonly settings: Settings
+  readonly catalog: Catalog
+}
+
+/** Whom to ask, in order, and how. */
+interface Plan extends Pick<Model, "effort" | "pastLimit"> {
+  readonly sources: readonly Source[]
+}
+
 export function createHandler(gateway: Gateway) {
-  async function forward(request: Request, endpoint: Endpoint, listed: Config, client: Client, log: LogLine) {
+  /** `accountName` is there when the client asks an exposed account for one of its own models. */
+  async function forward(
+    request: Request,
+    endpoint: Endpoint,
+    listed: Config,
+    client: Client,
+    log: LogLine,
+    accountName: string | undefined,
+  ) {
     const payload = await readPayload(request).catch(error => {
       throw error instanceof Refusal ? error : refusals.invalidBody()
     })
     const name = payload instanceof FormData ? payload.get("model") : payload.model
-    const { config, settings, catalog } = await openHome(gateway, listed, client)
+    const home = await openHome(gateway, listed, client)
+    log.set({ model: JSON.stringify(String(name).slice(0, 80)) })
+    const plan =
+      accountName === undefined
+        ? planNamed(home, client, endpoint, payload, name, log)
+        : planExposed(home, client, endpoint, accountName, name, log)
+    return ask(request, { ...home, client, endpoint, payload }, plan, log)
+  }
+
+  /** One model of an exposed account. Nothing stands in for it, because the client chose exactly this one. */
+  function planExposed(home: Home, client: Client, endpoint: Endpoint, accountName: string, name: unknown, log: LogLine): Plan {
+    const { config, settings, catalog } = home
+    const account = exposedAccount(config, accountName, client, settings)
+    const info = account && exposedModels(account, catalog).find(({ id }) => id === name)
+    if (!info || (info.type === "image") !== endpoint.startsWith("images/")) throw refusals.unknownModel()
+    if (voiceOf(account) === "chatgpt" && endpoint === "chat/completions") throw refusals.unknownModel()
+    const source = { account: accountName, model: info.id }
+    log.set({ model: nameOf(source) })
+    return { sources: [source], pastLimit: false }
+  }
+
+  /** A model from the settings, with the sources this client may use. */
+  function planNamed(home: Home, client: Client, endpoint: Endpoint, payload: Payload, name: unknown, log: LogLine): Plan {
+    const { config, settings, catalog } = home
     const model = settings.models.find(({ id }) => id === name)
-    log.set({ model: model?.id ?? JSON.stringify(String(name).slice(0, 80)) })
+    if (model) log.set({ model: model.id })
     // Only names from the settings count. A provider's own model ID or an "account/model" gets the same answer as a typo.
     if (!model || (model.type === "image") !== endpoint.startsWith("images/")) throw refusals.unknownModel()
     const allowed = allowedSources(config, model, client, settings).filter(source => {
@@ -106,8 +166,16 @@ export function createHandler(gateway: Gateway) {
       return !info || Array.from(attached).every(kind => info.capabilities.input.includes(kind))
     })
     // When nobody reads it, the provider explains it better.
-    const sources = able.length > 0 ? able : allowed
+    return { sources: able.length > 0 ? able : allowed, effort: model.effort, pastLimit: model.pastLimit }
+  }
 
+  async function ask(
+    request: Request,
+    asked: Pick<Home, "config" | "catalog"> & { readonly client: Client; readonly endpoint: Endpoint; readonly payload: Payload },
+    { sources, effort, pastLimit }: Plan,
+    log: LogLine,
+  ) {
+    const { config, client, catalog, endpoint, payload } = asked
     const failures: Extract<Outcome, { refusal: Refusal }>[] = []
     for (const source of sources) {
       const last = source === sources.at(-1)
@@ -115,13 +183,13 @@ export function createHandler(gateway: Gateway) {
       const outcome = await askSource(
         gateway,
         source,
-        { config, client, catalog, endpoint, payload, headers: request.headers, effort: model.effort, signal: request.signal },
+        { config, client, catalog, endpoint, payload, headers: request.headers, effort, signal: request.signal },
         !last && endpoint === "responses",
       )
       if (!("refusal" in outcome)) return passOn(outcome.answer, source, config.accounts.get(source.account)!, request.signal, log)
       failures.push(outcome)
       log.set({ failed: failures.map((failure, index) => `${sources[index].account}:${failure.note}`).join(","), code: outcome.code })
-      if (!mayMoveOn(outcome.refusal, model.pastLimit)) break
+      if (!mayMoveOn(outcome.refusal, pastLimit)) break
     }
     const { refusal, answer } = tellingOf(failures)
     // The provider's own words, when they aren't about an account.
@@ -166,6 +234,14 @@ export function createHandler(gateway: Gateway) {
       const client = await findClient(listed, gateway.keys, request.headers.get("authorization"))
       if (!client) throw refusals.unknownKey()
       log.set({ client: client.name })
+      const { account, path } = route(pathname)
+      if (request.method === "GET" && account !== undefined && path === "/v1/models") {
+        log.set({ endpoint: "models", account })
+        const { config, settings, catalog } = await openHome(gateway, listed, client)
+        const models = listAccountModels(config, account, client, catalog, settings)
+        if (!models) throw refusals.unknownModel()
+        return log.answer(Response.json(models))
+      }
       if (request.method === "GET" && (pathname === "/v1/models" || pathname === "/v1/home")) {
         const { config, settings, catalog } = await openHome(gateway, listed, client)
         if (pathname === "/v1/models") {
@@ -176,12 +252,12 @@ export function createHandler(gateway: Gateway) {
         const ready = (name: string) => isReady(gateway, name, config.accounts.get(name)!, client.name)
         return Response.json(await homeOf(config, settings, client, catalog, ready))
       }
-      const endpoint = request.method === "POST" ? ENDPOINTS[pathname] : undefined
+      const endpoint = request.method === "POST" ? ENDPOINTS[path] : undefined
       if (!endpoint) throw refusals.unknownEndpoint()
       log.set({ endpoint })
       // A model may think for minutes before its first word.
       server?.timeout(request, 0)
-      return await forward(request, endpoint, listed, client, log)
+      return await forward(request, endpoint, listed, client, log, account)
     } catch (error) {
       if (request.signal.aborted) {
         log.set({ closed: "client" })
